@@ -13,7 +13,7 @@ const notice = text => { el('notice').textContent = text; };
 const scope = () => ({ provider: el('provider').value || undefined, model: el('model').value || undefined });
 
 async function send(op, params) {
-  const response = await fetch('/v1/page', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ModelTrace-Page': key },
+  const response = await fetch('v1/page', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ModelTrace-Page': key },
     body: JSON.stringify({ op, ...params }), signal: AbortSignal.timeout(45_000) });
   const data = await response.json();
   if (!response.ok) throw new Error(reasons[data.error] || '操作未完成，请检查 Magpie 连接与权限。');
