@@ -119,7 +119,7 @@ async function refresh() {
     li.textContent = `${entry.provider} · ${entry.label} · ${format(entry.at)}`;
     const button = document.createElement('button'); button.textContent = '恢复账号'; button.disabled = !state.manage;
     button.onclick = () => safe(async () => { const { results } = await send('restore', { accountIds: [entry.accountId] });
-      notice(results[0]?.status === 'restored' ? '账号已恢复。' : '未能确认账号恢复，请检查本机状态。'); await refresh(); await details(); });
+      notice(results[0]?.status === 'restored' ? '账号已恢复。' : '未能确认账号恢复，请检查本机状态。'); await refresh(); await details(); await preview(); });
     li.append(button);
     return li;
   }));
