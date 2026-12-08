@@ -43,6 +43,32 @@ test('route proof requires the requested model, completed single try and pinned 
 });
 
 describe('batch service', () => {
+  test('one exhausted subscription leaves the rest of its provider testable', async () => {
+    const store = createStore(':memory:');
+    const exhausted = managed('codex', 'a', ['codex/gpt-6-luna', 'codex/gpt-6-sol'], 'account');
+    const available = managed('codex', 'b', ['codex/gpt-6-luna'], 'account');
+    const attempts = [];
+    const scanner = createScanner({ store, scorer: () => accepted('gpt-6-luna'), gateway: {
+      accounts: async () => [exhausted, available],
+      async probe(target, question) {
+        attempts.push(target.accountId);
+        if (target.accountId === exhausted.accountId) throw new ProbeError('rate_limited', 429, 120_000);
+        await Bun.sleep(2);
+        return output(question);
+      },
+    } });
+    try {
+      const { runId } = await scanner.dispatch({ op: 'start', provider: 'codex' });
+      await scanner.idle();
+      const { rows } = await scanner.dispatch({ op: 'details', runId });
+      expect(rows.map(row => [row.status, row.reason])).toEqual([
+        ['failed', 'rate_limited'], ['failed', 'rate_limited'], ['match', null],
+      ]);
+      expect(attempts.filter(id => id === exhausted.accountId)).toHaveLength(1);
+      expect(attempts.filter(id => id === available.accountId)).toHaveLength(3);
+    } finally { store.close(); }
+  });
+
   test('concurrency, schedule catch-up, new evidence, partial writes and restoration', async () => {
     const store = createStore(':memory:');
     let now = Date.parse('2026-12-09T07:00:00+08:00');

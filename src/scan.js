@@ -83,14 +83,16 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
   }
 
   async function challenge(target, question, signal) {
+    // A pinned subscription can hit its own quota while the other accounts still work.
+    const cooldownKey = target.kind === 'account' ? `account:${target.accountId}` : `provider:${target.provider}`;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const wait = (cooldown.get(target.provider) ?? 0) - now();
+      const wait = (cooldown.get(cooldownKey) ?? 0) - now();
       if (wait > 60_000) throw new ProbeError('rate_limited');
       if (wait > 0) await sleep(wait, signal);
       try { return await gateway.probe(target, question, signal); }
       catch (error) {
         if (errorCode(error) !== 'rate_limited') throw error;
-        cooldown.set(target.provider, Math.max(cooldown.get(target.provider) ?? 0, now() + (error.retryAfter ?? 2_000)));
+        cooldown.set(cooldownKey, Math.max(cooldown.get(cooldownKey) ?? 0, now() + (error.retryAfter ?? 2_000)));
         if (attempt === 1) throw error;
       }
     }
@@ -129,7 +131,13 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       try {
         const selected = await targets({ ...scope, scheduled: Boolean(slot) });
         const ids = store.addRows(id, selected);
-        const queued = selected.flatMap((target, index) => target.expected ? [{ ...target, row: ids[index] }] : []);
+        const modelIndex = new Map();
+        const queued = selected.flatMap((target, index) => {
+          if (!target.expected) return [];
+          const pass = modelIndex.get(target.accountId) ?? 0;
+          modelIndex.set(target.accountId, pass + 1);
+          return [{ ...target, row: ids[index], pass }];
+        }).sort((first, second) => first.pass - second.pass);
         await boundedScan(queued, signal, async target => store.record(target.row, await inspect(target, signal)));
         store.finish(id, signal.aborted ? 'cancelled' : 'completed', signal.aborted ? 'cancelled' : selected.length ? null : 'no_targets', now());
       } catch (error) {
