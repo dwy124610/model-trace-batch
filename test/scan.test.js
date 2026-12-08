@@ -1,0 +1,103 @@
+import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { currentSlot, createScanner } from '../src/scan.js';
+import { createStore } from '../src/store.js';
+import { matchesRoute } from '../src/gateway.js';
+import { challenges, outcome, sample, score } from '../src/probes.js';
+import provenance from '../vendor/provenance.json' with { type: 'json' };
+
+const accepted = model => ({ accepted: model, candidate: model, score: 0.94, reason: null });
+const managed = (provider, suffix, models, kind = 'key') => ({
+  accountId: suffix.repeat(43), provider, nativeId: suffix.repeat(10), pin: `${provider}/${suffix.repeat(10)}`,
+  enabled: true, kind, label: `Account ${suffix}`, models,
+});
+const output = question => Array.from({ length: question.expected_count }, (_, i) => (i * 133) % 355 + 1).join(', ');
+
+test('bundled reference matches its origin and valid three-challenge scoring', () => {
+  for (const entry of provenance.files) {
+    const actual = readFileSync(new URL('../vendor/' + entry.local, import.meta.url));
+    expect(createHash('sha256').update(actual).digest('hex')).toBe(entry.sha256);
+  }
+  const generated = challenges();
+  expect(new Set(generated.map(q => q.expected_count)).size).toBe(3);
+  expect(sample('explanation, 2, 3', 330)).toBeNull();
+  expect(sample('356, 1', 330)).toBeNull();
+  expect(score(generated.map(q => sample(output(q), q.expected_count)))).toHaveProperty('score');
+  expect(outcome('gpt-6-luna', accepted('gpt-6-sol'))).toBeNull();
+  expect(outcome('gpt-6-luna', accepted('gpt-6-sol'), accepted('gpt-6-sol')).status).toBe('mismatch');
+  expect(outcome('gpt-6-luna', accepted('gpt-6-sol'), accepted('gpt-6-luna')).status).toBe('review');
+  expect(outcome('gpt-6.1-sol', accepted('gpt-6-astra'), accepted('gpt-6-astra')).status).toBe('review');
+});
+
+test('route proof requires the requested model, completed single try and pinned account', () => {
+  const target = { ...managed('fixture', 'a', []), model: 'fixture/gpt-6-luna' };
+  const seat = { id: 'fixture#aaaaaaaaaa', model: target.model, provider: target.provider, kind: 'key' };
+  const route = { done: true, asked: target.model, pinned: target.pin, order: [seat], tries: [{ ...seat, done: true, status: 200 }] };
+  expect(matchesRoute(route, target)).toBe(true);
+  expect(matchesRoute({ ...route, pinned: 'fixture/other' }, target)).toBe(false);
+  expect(matchesRoute({ ...route, order: [{ ...seat, id: 'fixture#bbbbbbbbbb' }] }, target)).toBe(false);
+  expect(matchesRoute({ ...route, tries: [...route.tries, { ...route.tries[0], status: 429 }] }, target)).toBe(false);
+  const login = { ...target, kind: 'account', user: 'known@example.invalid' };
+  expect(matchesRoute({ ...route, order: [{ ...seat, kind: 'account', who: login.user }] }, login)).toBe(true);
+});
+
+describe('batch service', () => {
+  test('concurrency, schedule catch-up, new evidence, partial writes and restoration', async () => {
+    const store = createStore(':memory:');
+    let now = Date.parse('2026-12-09T07:00:00+08:00');
+    const accounts = [
+      ...'abcd'.split('').map(suffix => managed('codex', suffix, ['codex/gpt-6-luna'], 'account')),
+      managed('codex', 'e', ['codex/gpt-6-luna']),
+      managed('other', 'f', ['other/gpt-6-luna', 'other/unlisted']),
+    ];
+    let inFlight = 0, highWater = 0, total = 0;
+    const updates = [];
+    const gateway = {
+      canManage: true,
+      accounts: async provider => accounts.filter(a => !provider || a.provider === provider),
+      async probe(_target, question) {
+        inFlight++; total++;
+        highWater = Math.max(highWater, inFlight);
+        await Bun.sleep(3);
+        inFlight--;
+        return output(question);
+      },
+      async update(item, enabled) { updates.push([item.accountId, enabled]); item.enabled = enabled; },
+    };
+    const scanner = createScanner({ gateway, store, now: () => now, scorer: () => accepted('gpt-6-sol') });
+    await scanner.dispatch({ op: 'schedule', enabled: true });
+    scanner.tick();
+    expect(scanner.idle()).toBeUndefined();
+    now = Date.parse('2026-12-09T14:20:00+08:00');
+    scanner.tick();
+    await scanner.idle();
+    scanner.tick();
+    expect(scanner.idle()).toBeUndefined();
+    const scheduled = await scanner.dispatch({ op: 'scheduledResult' });
+    expect(scheduled.slot).toEqual(currentSlot(now));
+    expect(scheduled.counts.mismatch).toBe(4);
+    expect(total).toBe(24);
+    expect(highWater).toBe(3);
+    expect(scanner.summary()).toEqual({ available: false });
+    await scanner.dispatch({ op: 'share', enabled: true });
+    expect(scanner.summary()).toEqual({ available: true, at: now, total: 4, anomalies: 4 });
+    const { rows } = await scanner.dispatch({ op: 'details', runId: scheduled.id, status: 'mismatch' });
+    expect(rows).toHaveLength(4);
+    expect(JSON.stringify(rows)).not.toContain('nativeId');
+    const apply = await scanner.dispatch({ op: 'apply', runId: scheduled.id, rowIds: [rows[0].id, rows[0].id, 9999] });
+    expect(apply.results.map(r => r.status)).toEqual(['blocked', 'duplicate', 'stale']);
+    expect(accounts[0].enabled).toBe(false);
+    await expect(scanner.dispatch({ op: 'restore', accountIds: [rows[0].accountId] }, 'codex')).rejects.toThrow('forbidden');
+    const restore = await scanner.dispatch({ op: 'restore', accountIds: [rows[0].accountId] });
+    expect(restore.results[0].status).toBe('restored');
+    expect(updates).toEqual([[accounts[0].accountId, false], [accounts[0].accountId, true]]);
+    const manual = await scanner.dispatch({ op: 'start', provider: 'other' });
+    await scanner.idle();
+    const detail = await scanner.dispatch({ op: 'details', runId: manual.runId });
+    expect(detail.run.counts.unsupported).toBe(1);
+    expect(detail.run.counts.mismatch).toBe(1);
+    expect(currentSlot(Date.parse('2026-12-10T02:00:00+08:00'))).toBe('2026-12-09T18:00:00+08:00');
+    store.close();
+  });
+});

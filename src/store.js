@@ -1,0 +1,112 @@
+import { Database } from 'bun:sqlite';
+import { chmodSync } from 'node:fs';
+
+export const outcomes = ['pending', 'match', 'mismatch', 'review', 'failed', 'unsupported', 'cancelled', 'interrupted'];
+
+export function createStore(path) {
+  const db = new Database(path, { strict: true });
+  if (path !== ':memory:') chmodSync(path, 0o600);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS runs (
+      id TEXT PRIMARY KEY, origin TEXT NOT NULL, slot TEXT UNIQUE, bank TEXT NOT NULL,
+      startedAt INTEGER NOT NULL, finishedAt INTEGER, status TEXT NOT NULL,
+      reason TEXT
+    );
+    CREATE TABLE IF NOT EXISTS rows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, runId TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+      accountId TEXT NOT NULL, provider TEXT NOT NULL, label TEXT NOT NULL, model TEXT NOT NULL, expected TEXT,
+      status TEXT NOT NULL, reason TEXT, evidence TEXT, UNIQUE(runId, accountId, model)
+    );
+    CREATE INDEX IF NOT EXISTS rows_run ON rows(runId, id);
+    CREATE INDEX IF NOT EXISTS rows_account ON rows(accountId, model, id DESC);
+    CREATE TABLE IF NOT EXISTS blocked (
+      accountId TEXT PRIMARY KEY, provider TEXT NOT NULL, label TEXT NOT NULL, at INTEGER NOT NULL
+    );
+  `);
+  const get = (sql, ...args) => db.query(sql).get(...args);
+  const all = (sql, ...args) => db.query(sql).all(...args);
+  const run = (sql, ...args) => db.query(sql).run(...args);
+  const stored = value => value && ({ ...value, evidence: value.evidence ? JSON.parse(value.evidence) : undefined });
+  const filter = provider => provider ? [' AND provider = ?', [provider]] : ['', []];
+
+  function summary(value, provider) {
+    if (!value) return null;
+    const [restriction, args] = filter(provider);
+    const counts = Object.fromEntries(outcomes.map(status => [status, 0]));
+    for (const { status, count } of all(`SELECT status, COUNT(*) AS count FROM rows WHERE runId = ?${restriction} GROUP BY status`, value.id, ...args)) {
+      counts[status] = count;
+    }
+    return { ...value, counts, total: Object.values(counts).reduce((sum, count) => sum + count, 0) };
+  }
+
+  const finishedScheduled = () => get("SELECT * FROM runs WHERE origin = 'scheduled' AND status != 'running' ORDER BY startedAt DESC LIMIT 1");
+
+  return {
+    close: () => db.close(),
+    get(key) { const value = get('SELECT value FROM settings WHERE key = ?', key); return value ? JSON.parse(value.value) : null; },
+    set(key, value) { run('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, JSON.stringify(value)); },
+    repair(now) {
+      db.transaction(() => {
+        run("UPDATE rows SET status = 'interrupted', reason = 'host_restarted' WHERE status = 'pending' AND runId IN (SELECT id FROM runs WHERE status = 'running')");
+        run("UPDATE runs SET status = 'interrupted', reason = 'host_restarted', finishedAt = ? WHERE status = 'running'", now);
+      })();
+    },
+    hasSlot: slot => Boolean(get('SELECT id FROM runs WHERE slot = ?', slot)),
+    create(value) {
+      run("INSERT INTO runs (id, origin, slot, bank, startedAt, status) VALUES (?, ?, ?, ?, ?, 'running')",
+        value.id, value.origin, value.slot, value.bank, value.startedAt);
+    },
+    addRows(id, targets) {
+      const insert = db.query('INSERT INTO rows (runId, accountId, provider, label, model, expected, status, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id');
+      return db.transaction(() => targets.map(t => insert.get(id, t.accountId, t.provider, t.label, t.model, t.expected,
+        t.expected ? 'pending' : 'unsupported', t.expected ? null : 'not_in_bank').id))();
+    },
+    record(id, result) {
+      run("UPDATE rows SET status = ?, reason = ?, evidence = ? WHERE id = ? AND status = 'pending'", result.status,
+        result.reason ?? null, result.evidence ? JSON.stringify(result.evidence) : null, id);
+    },
+    finish(id, status, reason, now) {
+      db.transaction(() => {
+        run("UPDATE rows SET status = ?, reason = ? WHERE runId = ? AND status = 'pending'",
+          status === 'cancelled' ? 'cancelled' : 'failed', reason, id);
+        run("UPDATE runs SET status = ?, reason = ?, finishedAt = ? WHERE id = ? AND status = 'running'", status, reason, now, id);
+        run('DELETE FROM runs WHERE finishedAt < ?', now - 30 * 86_400_000);
+      })();
+    },
+    history(provider) {
+      const list = provider ? all('SELECT * FROM runs WHERE id IN (SELECT runId FROM rows WHERE provider = ?) ORDER BY startedAt DESC LIMIT 15', provider)
+        : all('SELECT * FROM runs ORDER BY startedAt DESC LIMIT 15');
+      return list.map(value => summary(value, provider));
+    },
+    details(id, after, provider, status) {
+      const [restriction, args] = filter(provider);
+      return {
+        run: summary(get('SELECT * FROM runs WHERE id = ?', id), provider),
+        rows: all(`SELECT rows.*, blocked.accountId IS NOT NULL AS blocked FROM rows LEFT JOIN blocked USING (accountId) WHERE runId = ? AND id > ?${restriction.replace('provider', 'rows.provider')}${status ? ' AND rows.status = ?' : ''} ORDER BY id LIMIT 60`,
+          id, after, ...args, ...(status ? [status] : [])).map(stored),
+      };
+    },
+    actionable(id, rowId, provider) {
+      const found = get('SELECT rows.*, runs.bank, runs.status AS runStatus FROM rows JOIN runs ON runs.id = rows.runId WHERE rows.id = ? AND rows.runId = ?', rowId, id);
+      if (!found || found.status !== 'mismatch' || (provider && found.provider !== provider) || found.runStatus === 'running' ||
+          get('SELECT id FROM rows WHERE accountId = ? AND model = ? ORDER BY id DESC LIMIT 1', found.accountId, found.model)?.id !== rowId) return null;
+      return found;
+    },
+    blocks(provider) {
+      const [sql, args] = filter(provider);
+      return all(`SELECT accountId, provider, label, at FROM blocked WHERE 1 = 1${sql} ORDER BY at DESC`, ...args);
+    },
+    block(account, at) { run('INSERT INTO blocked VALUES (?, ?, ?, ?) ON CONFLICT(accountId) DO NOTHING', account.accountId, account.provider, account.label, at); },
+    unblock(accountId) { run('DELETE FROM blocked WHERE accountId = ?', accountId); },
+    latestScheduled: () => summary(finishedScheduled()),
+    publicSummary() {
+      const latest = finishedScheduled();
+      if (!latest) return { available: true, at: null, total: 0, anomalies: 0 };
+      const result = summary(latest);
+      return { available: true, at: result.finishedAt, total: result.total, anomalies: result.counts.mismatch };
+    },
+  };
+}

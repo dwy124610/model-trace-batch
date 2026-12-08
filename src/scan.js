@@ -1,0 +1,229 @@
+import { randomUUID } from 'node:crypto';
+import { bankVersion, challenges, expectedModel, officialGPT, outcome, sample, score } from './probes.js';
+import { ProbeError } from './gateway.js';
+import { outcomes } from './store.js';
+
+const clock = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric',
+  month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+const providerId = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+const opaqueId = /^[a-z0-9_-]{43}$/i;
+const jobId = /^[a-f0-9-]{36}$/i;
+const scheduleKey = 'officialGPT';
+const shareKey = 'shareSummary';
+
+export function currentSlot(now) {
+  const parts = time => Object.fromEntries(clock.formatToParts(time).map(({ type, value }) => [type, value]));
+  let date = parts(now);
+  const hour = ['18', '12', '08'].find(candidate => Number(date.hour) >= Number(candidate)) ?? '18';
+  if (Number(date.hour) < 8) date = parts(now - 86_400_000);
+  return `${date.year}-${date.month}-${date.day}T${hour}:00:00+08:00`;
+}
+
+const errorCode = error => error instanceof ProbeError ? error.code : 'internal_error';
+
+async function boundedScan(targets, signal, inspect) {
+  const inFlight = new Set();
+  const providers = new Map();
+  const accounts = new Set();
+  while (targets.length || inFlight.size) {
+    while (!signal.aborted && inFlight.size < 6) {
+      const next = targets.findIndex(target => !accounts.has(target.accountId) && (providers.get(target.provider) ?? 0) < 3);
+      if (next < 0) break;
+      const [target] = targets.splice(next, 1);
+      accounts.add(target.accountId);
+      providers.set(target.provider, (providers.get(target.provider) ?? 0) + 1);
+      const work = inspect(target).finally(() => {
+        accounts.delete(target.accountId);
+        providers.set(target.provider, providers.get(target.provider) - 1);
+        inFlight.delete(work);
+      });
+      inFlight.add(work);
+    }
+    if (!inFlight.size) return;
+    try { await Promise.race(inFlight); }
+    catch (error) {
+      await Promise.allSettled(inFlight);
+      throw error;
+    }
+  }
+}
+
+export function createScanner({ gateway, store, now = Date.now, scorer = score, sleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    const end = () => { clearTimeout(timer); signal.removeEventListener('abort', stop); };
+    const stop = () => { end(); reject(new ProbeError('cancelled')); };
+    const timer = setTimeout(() => { end(); resolve(); }, ms);
+    signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted) stop();
+  }) }) {
+  let active;
+  let changing = false;
+  const cooldown = new Map();
+  store.repair(now());
+
+  async function targets({ provider, model, accountId, scheduled }) {
+    const accounts = await gateway.accounts(scheduled ? 'codex' : provider);
+    const selected = accounts.filter(a => (!scheduled || a.kind === 'account' && a.provider === 'codex') &&
+      (accountId ? a.accountId === accountId : a.enabled));
+    return selected.flatMap(account => {
+      const models = account.models.filter(ref => (!model || ref === model) && (!scheduled || /\/gpt-/i.test(ref)));
+      return models.length ? models.map(ref => ({
+        ...account, model: ref, expected: scheduled && !officialGPT(ref) ? null : expectedModel(ref),
+      })) : model ? [] : [{ ...account, model: '', expected: null }];
+    });
+  }
+
+  async function preview(scope) {
+    const available = await targets(scope);
+    const providers = [...new Set(available.map(item => item.provider))].sort();
+    const models = [...new Set(available.map(item => item.model).filter(Boolean))].sort();
+    const supported = available.filter(item => item.expected).length;
+    return { providers, models, accounts: new Set(available.map(item => item.accountId)).size,
+      total: available.length, supported };
+  }
+
+  async function challenge(target, question, signal) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const wait = (cooldown.get(target.provider) ?? 0) - now();
+      if (wait > 60_000) throw new ProbeError('rate_limited');
+      if (wait > 0) await sleep(wait, signal);
+      try { return await gateway.probe(target, question, signal); }
+      catch (error) {
+        if (errorCode(error) !== 'rate_limited') throw error;
+        cooldown.set(target.provider, Math.max(cooldown.get(target.provider) ?? 0, now() + (error.retryAfter ?? 2_000)));
+        if (attempt === 1) throw error;
+      }
+    }
+  }
+
+  async function inspect(target, signal) {
+    let first;
+    async function round() {
+      const outputs = [];
+      for (const question of challenges()) {
+        const valid = sample(await challenge(target, question, signal), question.expected_count);
+        if (!valid) throw new ProbeError('invalid_sample');
+        outputs.push(valid);
+      }
+      return scorer(outputs);
+    }
+    try {
+      first = await round();
+      return outcome(target.expected, first) ?? outcome(target.expected, first, await round());
+    } catch (error) {
+      const reason = errorCode(error);
+      if (reason === 'cancelled' || signal.aborted) return { status: 'cancelled', reason: 'cancelled' };
+      return first ? { status: 'review', reason, evidence: [first] }
+        : { status: ['invalid_sample', 'route_unverified'].includes(reason) ? 'review' : 'failed', reason };
+    }
+  }
+
+  function start(scope, slot = null) {
+    if (active) return { runId: active.id, reused: true };
+    const id = randomUUID();
+    const controller = new AbortController();
+    const { signal } = controller;
+    store.create({ id, origin: slot ? 'scheduled' : 'manual', slot, bank: bankVersion, startedAt: now() });
+    active = { id, controller };
+    async function work() {
+      try {
+        const selected = await targets({ ...scope, scheduled: Boolean(slot) });
+        const ids = store.addRows(id, selected);
+        const queued = selected.flatMap((target, index) => target.expected ? [{ ...target, row: ids[index] }] : []);
+        await boundedScan(queued, signal, async target => store.record(target.row, await inspect(target, signal)));
+        store.finish(id, signal.aborted ? 'cancelled' : 'completed', signal.aborted ? 'cancelled' : selected.length ? null : 'no_targets', now());
+      } catch (error) {
+        store.finish(id, 'failed', errorCode(error), now());
+      } finally { active = undefined; }
+    }
+    active.done = work();
+    void active.done.catch(() => console.error('Model fingerprints could not save a batch.'));
+    return { runId: id, reused: false };
+  }
+
+  function tick() {
+    const enabledAt = store.get(scheduleKey);
+    if (typeof enabledAt !== 'number' || active) return;
+    const slot = currentSlot(now());
+    if (Date.parse(slot) >= enabledAt && !store.hasSlot(slot)) start({}, slot);
+  }
+
+  async function change(input, scope, enabled) {
+    if (changing) throw new ProbeError('write_busy');
+    if (!gateway.canManage) throw new ProbeError('admin_required');
+    changing = true;
+    try {
+      const blocked = enabled ? store.blocks(scope.provider) : [];
+      const candidates = enabled ? input.accountIds.map(accountId => blocked.find(a => a.accountId === accountId))
+        : input.rowIds.map(id => store.actionable(input.runId, id, scope.provider));
+      const accounts = new Map((await gateway.accounts(scope.provider)).map(account => [account.accountId, account]));
+      const touched = new Set();
+      const results = [];
+      for (const [index, target] of candidates.entries()) {
+        const account = accounts.get(target?.accountId);
+        const reference = enabled ? input.accountIds[index] : input.rowIds[index];
+        if (!target || !account || (!enabled && (target.bank !== bankVersion ||
+            !store.actionable(input.runId, reference, scope.provider) || !account.models.includes(target.model)))) {
+          results.push({ reference, status: 'stale' });
+          continue;
+        }
+        if (touched.has(account.accountId)) {
+          results.push({ reference, accountId: account.accountId, status: 'duplicate' });
+          continue;
+        }
+        touched.add(account.accountId);
+        try {
+          if (account.enabled !== enabled) {
+            await gateway.update(account, enabled);
+            if (!enabled) store.block(account, now());
+          }
+          if (enabled) store.unblock(account.accountId);
+          results.push({ reference, accountId: account.accountId, status: enabled ? 'restored' : 'blocked' });
+        } catch (error) {
+          results.push({ reference, accountId: account.accountId, status: 'failed', reason: errorCode(error) });
+        }
+      }
+      return { results };
+    } finally { changing = false; }
+  }
+
+  async function dispatch(input, providerLimit) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ProbeError('invalid_request');
+    const { op, runId, after = 0, model, accountId, status } = input;
+    const provider = input.provider ?? providerLimit;
+    if ((provider !== undefined && (typeof provider !== 'string' || !providerId.test(provider) || providerLimit && providerLimit !== provider)) ||
+        (model !== undefined && (typeof model !== 'string' || model.length > 230 || !model.includes('/') || provider && !model.startsWith(provider + '/'))) ||
+        (accountId !== undefined && (typeof accountId !== 'string' || !opaqueId.test(accountId)))) throw new ProbeError('invalid_selection');
+    const scope = { provider, model, accountId };
+    if (op === 'preview') return preview(scope);
+    if (op === 'state') return { version: 1, manage: gateway.canManage && !providerLimit,
+      active: providerLimit ? null : active?.id ?? null, history: store.history(provider),
+      scheduled: !providerLimit && store.get(scheduleKey) !== null, shareSummary: !providerLimit && store.get(shareKey) === true,
+      blocked: store.blocks(provider) };
+    if (op === 'details' && typeof runId === 'string' && jobId.test(runId) && Number.isSafeInteger(after) && after >= 0 &&
+        (status === undefined || outcomes.includes(status))) {
+      const value = store.details(runId, after, provider, status);
+      if (providerLimit && !value.run?.total) throw new ProbeError('invalid_selection');
+      return value;
+    }
+    if (op === 'start') return start(scope);
+    if (providerLimit) throw new ProbeError('forbidden');
+    if (op === 'cancel' && active && active.id === runId) { active.controller.abort(); return { stopped: true }; }
+    if (op === 'schedule' && typeof input.enabled === 'boolean') {
+      if (input.enabled && store.get(scheduleKey) === null) store.set(scheduleKey, now());
+      if (!input.enabled) store.set(scheduleKey, null);
+      return { enabled: input.enabled };
+    }
+    if (op === 'share' && typeof input.enabled === 'boolean') { store.set(shareKey, input.enabled); return { enabled: input.enabled }; }
+    if (op === 'scheduledResult') return store.latestScheduled();
+    if (op === 'apply' && typeof runId === 'string' && jobId.test(runId) &&
+        Array.isArray(input.rowIds) && input.rowIds.length > 0 && input.rowIds.length <= 500 &&
+        input.rowIds.every(id => Number.isSafeInteger(id) && id > 0)) return change(input, scope, false);
+    if (op === 'restore' && Array.isArray(input.accountIds) && input.accountIds.length > 0 && input.accountIds.length <= 500 &&
+        input.accountIds.every(id => typeof id === 'string' && opaqueId.test(id))) return change(input, scope, true);
+    throw new ProbeError('invalid_request');
+  }
+
+  return { dispatch, tick, idle: () => active?.done, stop: () => active?.controller.abort(),
+    summary: () => store.get(shareKey) === true ? store.publicSummary() : { available: false } };
+}

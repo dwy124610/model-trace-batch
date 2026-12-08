@@ -1,0 +1,14 @@
+:root{color-scheme:light dark;font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:Canvas;color:CanvasText}
+body{margin:0}main{max-width:1100px;margin:auto;padding:22px}
+h1{font-size:26px;margin:0}h2{font-size:16px;margin:0 0 14px}p{margin:8px 0}
+section{border:1px solid color-mix(in srgb,CanvasText 17%,Canvas);padding:16px;border-radius:10px;margin:16px 0}
+.filters{display:flex;align-items:end;flex-wrap:wrap;gap:12px}
+label{display:grid;gap:4px}label.check{display:flex;gap:8px;align-items:center;min-height:44px}
+select,button{font:inherit;padding:8px 10px;min-height:40px;max-width:100%;border:1px solid GrayText;border-radius:6px;background:Canvas;color:CanvasText}
+button:not(:disabled){cursor:pointer}.primary{background:#1463b4;color:white;border-color:#1463b4}.danger{color:#b52b35}
+button:disabled{opacity:.58}.muted{color:GrayText}#tableRegion{overflow:auto;margin-bottom:10px}
+table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:9px 7px;border-bottom:1px solid color-mix(in srgb,CanvasText 17%,Canvas);vertical-align:top}
+th:first-child,td:first-child{width:30px}.wide{overflow-wrap:anywhere;min-width:100px}.sub{display:block;font-size:12px;color:GrayText}
+li{margin:7px 0}li button{margin-left:10px}:focus-visible{outline:2px solid #237bd9;outline-offset:2px}
+[hidden]{display:none!important}@media(prefers-color-scheme:dark){.danger{color:#ffb2b6}}
+@media(max-width:570px){main{padding:12px}section{padding:12px}.filters>label{max-width:100%}}

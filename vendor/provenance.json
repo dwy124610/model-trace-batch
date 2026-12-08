@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/xqy2006/ModelTrace",
+  "commit": "09a0ae5009d943aa6cb5dd3c914b83b7e70826ac",
+  "license": "MIT",
+  "normalization": "UTF-8 with LF line endings",
+  "files": [
+    { "upstream": "static/fingerprint-core.js", "local": "fingerprint-core.js", "sha256": "41d2db86d6a9cf6b1e8a4b6e57bf334279babcd2cecfd9c4800fe3e7a8bf72f8" },
+    { "upstream": "data/unified_bank.json", "local": "unified_bank.json", "sha256": "77e3a4b469ffdd8de4a546cc790cf71b72caf6e3de777ccb82e2ce9d39b697f7" }
+  ]
+}
