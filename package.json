@@ -13,8 +13,8 @@
   },
   "magpie": {
     "page": {
-      "title": "Model fingerprints",
-      "titles": { "zh": "模型指纹", "zh-TW": "模型指紋" },
+      "title": "Batch model fingerprints",
+      "titles": { "zh": "模型指纹批检", "zh-TW": "模型指紋批檢" },
       "file": "boot/index.html",
       "service": { "port": 45676, "option": "port" }
     },
