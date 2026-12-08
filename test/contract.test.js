@@ -14,6 +14,10 @@ test('authenticated summary has an independent read-only capability', async () =
     headers: { 'X-ModelTrace-Service': key, 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) },
     body: JSON.stringify({ input: { op: 'apply' } }) });
   try {
+    const style = await fetch(`http://127.0.0.1:${port}/style.css`, { method: 'HEAD', headers: { Origin: 'null' } });
+    expect(style.status).toBe(200);
+    expect(style.headers.get('access-control-allow-origin')).toBe('null');
+    expect(style.headers.get('content-security-policy')).toContain('wails: http://wails.localhost');
     expect(await (await call('summary', summary)).json()).toEqual({ available: true, at: 1, total: 8, anomalies: 2 });
     expect((await call('mobile', summary)).status).toBe(403);
     expect((await call('summary', full)).status).toBe(403);

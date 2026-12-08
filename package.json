@@ -6,7 +6,7 @@
   "main": "./src/index.js",
   "license": "MIT",
   "repository": "https://github.com/dwy124610/model-trace-batch",
-  "keywords": ["magpie-plugin", "opencode-plugin", "model-fingerprint"],
+  "keywords": ["magpie-plugin", "magpie-page", "opencode-plugin", "model-fingerprint"],
   "files": ["src/", "boot/", "web/", "vendor/"],
   "scripts": {
     "test": "bun test"
