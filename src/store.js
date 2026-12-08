@@ -23,9 +23,13 @@ export function createStore(path) {
     CREATE INDEX IF NOT EXISTS rows_run ON rows(runId, id);
     CREATE INDEX IF NOT EXISTS rows_account ON rows(accountId, model, id DESC);
     CREATE TABLE IF NOT EXISTS blocked (
-      accountId TEXT PRIMARY KEY, provider TEXT NOT NULL, label TEXT NOT NULL, at INTEGER NOT NULL
+      accountId TEXT PRIMARY KEY, provider TEXT NOT NULL, label TEXT NOT NULL, at INTEGER NOT NULL,
+      confirmed INTEGER NOT NULL DEFAULT 1
     );
   `);
+  if (!db.query('PRAGMA table_info(blocked)').all().some(column => column.name === 'confirmed')) {
+    db.exec('ALTER TABLE blocked ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 1');
+  }
   const get = (sql, ...args) => db.query(sql).get(...args);
   const all = (sql, ...args) => db.query(sql).all(...args);
   const run = (sql, ...args) => db.query(sql).run(...args);
@@ -85,7 +89,7 @@ export function createStore(path) {
       const [restriction, args] = filter(provider);
       return {
         run: summary(get('SELECT * FROM runs WHERE id = ?', id), provider),
-        rows: all(`SELECT rows.*, blocked.accountId IS NOT NULL AS blocked FROM rows LEFT JOIN blocked USING (accountId) WHERE runId = ? AND id > ?${restriction.replace('provider', 'rows.provider')}${status ? ' AND rows.status = ?' : ''} ORDER BY id LIMIT 60`,
+        rows: all(`SELECT rows.*, COALESCE(blocked.confirmed, 0) AS blocked FROM rows LEFT JOIN blocked USING (accountId) WHERE runId = ? AND id > ?${restriction.replace('provider', 'rows.provider')}${status ? ' AND rows.status = ?' : ''} ORDER BY id LIMIT 60`,
           id, after, ...args, ...(status ? [status] : [])).map(stored),
       };
     },
@@ -97,9 +101,14 @@ export function createStore(path) {
     },
     blocks(provider) {
       const [sql, args] = filter(provider);
-      return all(`SELECT accountId, provider, label, at FROM blocked WHERE 1 = 1${sql} ORDER BY at DESC`, ...args);
+      return all(`SELECT accountId, provider, label, at FROM blocked WHERE confirmed = 1${sql} ORDER BY at DESC`, ...args);
     },
-    block(account, at) { run('INSERT INTO blocked VALUES (?, ?, ?, ?) ON CONFLICT(accountId) DO NOTHING', account.accountId, account.provider, account.label, at); },
+    blockPending: () => all('SELECT accountId, at FROM blocked WHERE confirmed = 0'),
+    block(account, at) {
+      run('INSERT INTO blocked VALUES (?, ?, ?, ?, 0) ON CONFLICT(accountId) DO UPDATE SET confirmed = 0, at = excluded.at',
+        account.accountId, account.provider, account.label, at);
+    },
+    confirmBlock(accountId) { run('UPDATE blocked SET confirmed = 1 WHERE accountId = ?', accountId); },
     unblock(accountId) { run('DELETE FROM blocked WHERE accountId = ?', accountId); },
     latestScheduled: () => summary(finishedScheduled()),
     publicSummary() {

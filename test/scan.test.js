@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { currentSlot, createScanner } from '../src/scan.js';
 import { createStore } from '../src/store.js';
-import { matchesRoute } from '../src/gateway.js';
+import { matchesRoute, ProbeError } from '../src/gateway.js';
 import { challenges, outcome, sample, score } from '../src/probes.js';
 import provenance from '../vendor/provenance.json' with { type: 'json' };
 
@@ -53,6 +53,7 @@ describe('batch service', () => {
     ];
     let inFlight = 0, highWater = 0, total = 0;
     const updates = [];
+    let loseWriteResponse = false;
     const gateway = {
       canManage: true,
       accounts: async provider => accounts.filter(a => !provider || a.provider === provider),
@@ -63,7 +64,11 @@ describe('batch service', () => {
         inFlight--;
         return output(question);
       },
-      async update(item, enabled) { updates.push([item.accountId, enabled]); item.enabled = enabled; },
+      async update(item, enabled) {
+        updates.push([item.accountId, enabled]);
+        item.enabled = enabled;
+        if (loseWriteResponse) throw new ProbeError('write_unverified');
+      },
     };
     const scanner = createScanner({ gateway, store, now: () => now, scorer: () => accepted('gpt-6-sol') });
     await scanner.dispatch({ op: 'schedule', enabled: true });
@@ -92,6 +97,16 @@ describe('batch service', () => {
     const restore = await scanner.dispatch({ op: 'restore', accountIds: [rows[0].accountId] });
     expect(restore.results[0].status).toBe('restored');
     expect(updates).toEqual([[accounts[0].accountId, false], [accounts[0].accountId, true]]);
+    accounts[2].enabled = false;
+    loseWriteResponse = true;
+    const partial = await scanner.dispatch({ op: 'apply', runId: scheduled.id, rowIds: [rows[1].id, rows[2].id] });
+    expect(partial.results.map(row => row.status)).toEqual(['failed', 'stale']);
+    const restarted = createScanner({ gateway, store, now: () => now });
+    expect((await restarted.dispatch({ op: 'state' })).blocked.map(row => row.accountId)).toEqual([accounts[1].accountId]);
+    loseWriteResponse = false;
+    await restarted.dispatch({ op: 'restore', accountIds: [accounts[1].accountId] });
+    expect(accounts[1].enabled).toBe(true);
+    expect(accounts[2].enabled).toBe(false);
     const manual = await scanner.dispatch({ op: 'start', provider: 'other' });
     await scanner.idle();
     const detail = await scanner.dispatch({ op: 'details', runId: manual.runId });

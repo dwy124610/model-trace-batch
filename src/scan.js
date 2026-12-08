@@ -148,12 +148,28 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     if (Date.parse(slot) >= enabledAt && !store.hasSlot(slot)) start({}, slot);
   }
 
+  async function recoverBlocks() {
+    const pending = store.blockPending();
+    if (changing || !pending.length) return;
+    changing = true;
+    try {
+      const accounts = new Map((await gateway.accounts(undefined, false)).map(account => [account.accountId, account.enabled]));
+      for (const { accountId, at } of pending) {
+        if (accounts.get(accountId) === false) store.confirmBlock(accountId);
+        // A timed-out gateway write can still be settling when the first read arrives.
+        if (accounts.get(accountId) === true && now() - at > 60_000) store.unblock(accountId);
+      }
+    } catch (error) {
+      if (!(error instanceof ProbeError)) throw error;
+    } finally { changing = false; }
+  }
+
   async function change(input, scope, enabled) {
     if (changing) throw new ProbeError('write_busy');
     if (!gateway.canManage) throw new ProbeError('admin_required');
     changing = true;
     try {
-      const blocked = enabled ? store.blocks(scope.provider) : [];
+      const blocked = store.blocks(scope.provider);
       const candidates = enabled ? input.accountIds.map(accountId => blocked.find(a => a.accountId === accountId))
         : input.rowIds.map(id => store.actionable(input.runId, id, scope.provider));
       const accounts = new Map((await gateway.accounts(scope.provider)).map(account => [account.accountId, account]));
@@ -172,10 +188,15 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
           continue;
         }
         touched.add(account.accountId);
+        if (!enabled && !account.enabled && !blocked.some(item => item.accountId === account.accountId)) {
+          results.push({ reference, accountId: account.accountId, status: 'stale' });
+          continue;
+        }
         try {
           if (account.enabled !== enabled) {
-            await gateway.update(account, enabled);
             if (!enabled) store.block(account, now());
+            await gateway.update(account, enabled);
+            if (!enabled) store.confirmBlock(account.accountId);
           }
           if (enabled) store.unblock(account.accountId);
           results.push({ reference, accountId: account.accountId, status: enabled ? 'restored' : 'blocked' });
@@ -196,10 +217,13 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
         (accountId !== undefined && (typeof accountId !== 'string' || !opaqueId.test(accountId)))) throw new ProbeError('invalid_selection');
     const scope = { provider, model, accountId };
     if (op === 'preview') return preview(scope);
-    if (op === 'state') return { version: 1, manage: gateway.canManage && !providerLimit,
-      active: providerLimit ? null : active?.id ?? null, history: store.history(provider),
-      scheduled: !providerLimit && store.get(scheduleKey) !== null, shareSummary: !providerLimit && store.get(shareKey) === true,
-      blocked: store.blocks(provider) };
+    if (op === 'state') {
+      if (!providerLimit) await recoverBlocks();
+      return { version: 1, manage: gateway.canManage && !providerLimit,
+        active: providerLimit ? null : active?.id ?? null, history: store.history(provider),
+        scheduled: !providerLimit && store.get(scheduleKey) !== null, shareSummary: !providerLimit && store.get(shareKey) === true,
+        blocked: store.blocks(provider) };
+    }
     if (op === 'details' && typeof runId === 'string' && jobId.test(runId) && Number.isSafeInteger(after) && after >= 0 &&
         (status === undefined || outcomes.includes(status))) {
       const value = store.details(runId, after, provider, status);
