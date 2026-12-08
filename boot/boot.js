@@ -16,21 +16,8 @@ async function connect() {
   const saved = await window.magpie?.options?.get?.();
   const customPort = Number(saved?.port);
   const port = Number.isInteger(customPort) && customPort >= 1024 && customPort <= 65535 ? customPort : 45676;
-  clearTimeout(timer);
   status.textContent = '正在连接本机模型指纹服务…';
-  retry.hidden = true;
-  const url = `http://127.0.0.1:${port}/`;
-  // WebKit can leave the boot document in place if the service is still starting.
-  const deadline = performance.now() + 9000;
-  while (performance.now() < deadline) {
-    const response = await fetch(url + 'style.css', { method: 'HEAD', credentials: 'omit', redirect: 'error',
-      signal: AbortSignal.timeout(750) }).catch(() => null);
-    if (response?.ok && response.headers.get('content-type')?.startsWith('text/css')) {
-      location.replace(url);
-      return;
-    }
-    await new Promise(resolve => setTimeout(resolve, 250));
-  }
-  unavailable();
+  // Magpie's sandbox lets this document navigate its own frame without opening network access.
+  location.replace(`http://127.0.0.1:${port}/`);
 }
-connect().catch(unavailable).finally(() => clearTimeout(timer));
+connect().catch(() => { clearTimeout(timer); unavailable(); });

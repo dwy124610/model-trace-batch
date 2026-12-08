@@ -49,7 +49,7 @@ export function serveModelTrace({ port, scanner, fullToken = token(), summaryTok
       if (request.headers.get('host') !== `127.0.0.1:${port}`) return new Response('Forbidden', { status: 403 });
       const { pathname } = new URL(request.url);
       const from = request.headers.get('origin');
-      const cors = from === 'null' ? { 'Access-Control-Allow-Origin': 'null', 'Access-Control-Allow-Private-Network': 'true', Vary: 'Origin' } : {};
+      const cors = from === 'null' ? { 'Access-Control-Allow-Origin': 'null', Vary: 'Origin' } : {};
       const json = (value, status = 200) => Response.json(value, { status, headers: { ...headers, ...cors } });
       if (pathname === '/v1/page' && request.method === 'OPTIONS' && from === 'null') {
         return new Response(null, { status: 204, headers: { ...headers, ...cors, 'Access-Control-Allow-Methods': 'POST',
@@ -81,9 +81,6 @@ export function serveModelTrace({ port, scanner, fullToken = token(), summaryTok
         }
       }
       const asset = Object.hasOwn(assets, pathname) && assets[pathname];
-      if (asset && pathname !== '/' && request.method === 'OPTIONS' && from === 'null') {
-        return new Response(null, { status: 204, headers: { ...headers, ...cors, 'Access-Control-Allow-Methods': 'GET, HEAD' } });
-      }
       if (!asset || !['GET', 'HEAD'].includes(request.method)) return new Response('Not found', { status: 404, headers });
       const file = Bun.file(new URL('../web/' + asset[0], import.meta.url));
       if (pathname === '/') {
