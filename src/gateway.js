@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 
 const providerPattern = /^[a-z0-9][a-z0-9_.-]{0,127}$/;
 const accountPattern = /^[a-z0-9][a-z0-9_-]{0,127}$/i;
@@ -106,12 +106,22 @@ export function createGateway({ url, secret, adminKey, fetcher = fetch }) {
     return rows.filter(item => counts.get(item.accountId) === 1);
   }
 
+  let traceCursor = 0;
+  async function readTrace(after, signal) {
+    const trace = await request(`/v1/magpie/trace?after=${after}`, { signal, timeout: 4_000 });
+    if (!Number.isSafeInteger(trace?.seq) || !Number.isSafeInteger(trace.pid) || !Array.isArray(trace.routes)) {
+      throw new ProbeError('route_unverified');
+    }
+    traceCursor = Math.max(traceCursor, trace.seq);
+    return trace;
+  }
+
   async function probe(target, challenge, signal) {
-    const session = randomUUID();
+    const cursor = await readTrace(traceCursor, signal);
     const response = await request('/v1/chat/completions', {
       body: { model: target.model, messages: [{ role: 'user', content: challenge.prompt }], max_tokens: 4096, stream: false,
         ...(target.lowEffort?.has(target.model) ? { reasoning_effort: 'low' } : {}) },
-      headers: { 'User-Agent': 'Magpie-ModelTrace', 'X-Magpie-Session': session, 'X-Magpie-Account': target.pin },
+      headers: { 'User-Agent': 'Magpie-ModelTrace', 'X-Magpie-Account': target.pin },
       timeout: 240_000, signal,
     });
     const choice = response?.choices?.[0];
@@ -120,17 +130,15 @@ export function createGateway({ url, secret, adminKey, fetcher = fetch }) {
     const output = typeof content === 'string' ? content : Array.isArray(content) ?
       content.filter(item => item?.type === 'text' && typeof item.text === 'string').map(item => item.text).join('') : '';
     if (!output || output.length > 16_000) throw new ProbeError('invalid_sample');
-    const path = `/v1/magpie/route?session=${session}`;
-    let routing = await request(path, { signal, timeout: 4_000 });
-    if (routing.route && !routing.route.done) routing = await request(path + `&after=${Number(routing.seq) || 0}&wait=2`, { signal, timeout: 4_000 });
-    const { route, seq } = routing;
-    if (!route?.done || !Number.isSafeInteger(seq) || route.asked !== target.model || route.model !== target.model) {
+    if (typeof response.id !== 'string' || !response.id || response.id.length > 256) {
       throw new ProbeError('route_unverified');
     }
-    // The session status deliberately omits account identity; correlate its ID with the local detailed trace.
-    const trace = await request(`/v1/magpie/trace?after=${Math.max(0, seq - 1)}`, { signal, timeout: 4_000 });
-    const matched = Array.isArray(trace?.routes) ? trace.routes.find(item => item.id === route.id && item.session === session) : null;
-    if (!matchesRoute(matched, target)) throw new ProbeError('route_unverified');
+    // Magpie's plugin host strips session headers. Its trace records the completion ID it returned.
+    const trace = await readTrace(cursor.seq, signal);
+    const matching = trace.routes.filter(route => route.responseId === response.id && route.seq > cursor.seq);
+    if (trace.pid !== cursor.pid || matching.length !== 1 || !matchesRoute(matching[0], target)) {
+      throw new ProbeError('route_unverified');
+    }
     return output;
   }
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createGateway } from '../src/gateway.js';
 import { challenges, sample } from '../src/probes.js';
 
@@ -37,7 +37,7 @@ const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
   seen.add(req.headers.get('authorization'));
   const prompt = body.messages?.at(-1)?.content ?? '';
   const count = Number(String(prompt).match(/(3[0-4][0-9]) 个/)?.[1] ?? 325);
-  return Response.json({ id: 'fixture', object: 'chat.completion', created: 1, model: 'gpt-6-luna',
+  return Response.json({ id: 'chatcmpl-fixture-' + randomUUID(), object: 'chat.completion', created: 1, model: 'gpt-6-luna',
     choices: [{ index: 0, message: { role: 'assistant', content: Array.from({ length: count }, (_, i) => i * 133 % 355 + 1).join(', ') }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 180, completion_tokens: 900, total_tokens: 1080 } });
 } });
@@ -86,11 +86,25 @@ try {
   const disabled = (await gateway.accounts('modeltrace-fixture', false)).find(account => account.accountId === accounts[0].accountId);
   assert.equal(disabled.enabled, false);
   assert.equal(await gateway.update(disabled, true), true);
-  const response = await fetch(page + '/v1/mobile', { method: 'POST', headers: {
-    'Content-Type': 'application/json', 'X-ModelTrace-Service': endpoint.key,
-  }, body: JSON.stringify({ input: { op: 'state' } }) });
-  assert.equal((await response.json()).manage, true);
-  console.log('Magpie host and page loaded; verified two pinned keys and native disable/restore readbacks.');
+  async function mobile(input) {
+    const response = await fetch(page + '/v1/mobile', { method: 'POST', headers: {
+      'Content-Type': 'application/json', 'X-ModelTrace-Service': endpoint.key,
+    }, body: JSON.stringify({ input }) });
+    assert(response.ok);
+    return response.json();
+  }
+  assert.equal((await mobile({ op: 'state' })).manage, true);
+  const { runId } = await mobile({ op: 'start', provider: 'modeltrace-fixture', model });
+  let detail;
+  for (let attempt = 0; attempt < 70; attempt++) {
+    detail = await mobile({ op: 'details', runId });
+    if (detail.run?.status !== 'running') break;
+    await Bun.sleep(100);
+  }
+  assert.equal(detail.run?.status, 'completed');
+  assert.equal(detail.rows.length, 2);
+  assert(detail.rows.every(row => row.evidence?.length >= 1), 'The real plugin worker must verify both accounts and reach scoring');
+  console.log('Verified native plugin scans on two pinned keys and native disable/restore readbacks.');
 } finally {
   upstream.stop(true);
   if (serving) { serving.kill(); await serving.exited; }
