@@ -10,9 +10,10 @@ export { currentSlot } from './cron.js';
 const providerId = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const opaqueId = /^[a-z0-9_-]{43}$/i;
 const jobId = /^[a-f0-9-]{36}$/i;
-const scheduleKey = 'officialGPT';
 const scheduleConfigKey = 'officialGPTConfig';
 const fixedSolKey = 'fixedSol';
+const concurrencyKey = 'accountConcurrency';
+const accountStartGap = 15_000;
 const solModel = 'gpt-6.1-sol';
 const modelId = /^[a-z0-9][a-z0-9._:-]*(?:\/[a-z0-9][a-z0-9._:-]*)*$/i;
 const modelName = ref => expectedModel(ref) ?? ref.split('/').slice(1).join('/').toLowerCase();
@@ -26,12 +27,12 @@ const rowSelection = ids => Array.isArray(ids) && ids.length > 0 && ids.length <
 
 const errorCode = error => error instanceof ProbeError ? error.code : 'internal_error';
 
-async function boundedScan(targets, signal, providerLimit, inspect) {
+async function boundedScan(targets, signal, limit, providerLimit, inspect) {
   const inFlight = new Set();
   const providers = new Map();
   const accounts = new Set();
   while (targets.length || inFlight.size) {
-    while (!signal.aborted && inFlight.size < 12) {
+    while (!signal.aborted && inFlight.size < limit) {
       let next = -1, fewest = Infinity;
       for (const [index, target] of targets.entries()) {
         const running = providers.get(target.provider) ?? 0;
@@ -76,18 +77,21 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
   const guard = createLunaGuard({ store, gateway, now, inspect, selectModel });
 
   function inspection() {
-    const enabledAt = store.get(scheduleKey);
     const saved = store.get(scheduleConfigKey);
-    return { ...(saved ?? { cron: typeof enabledAt === 'number' ? defaultCron : '',
-      enabledAt, models: store.get(fixedSolKey) === true ? [solModel] : [] }), accountIds: saved?.accountIds ?? null };
+    const accountIds = saved?.accountIds ?? null;
+    return { cron: accountIds?.length ? saved.cron : '', enabledAt: accountIds?.length ? saved.enabledAt : null,
+      models: saved?.models ?? (store.get(fixedSolKey) === true ? [solModel] : []), accountIds };
   }
 
   function saveInspection(cron, models, accountIds = inspection().accountIds) {
     const saved = inspection();
     const normalized = [...new Set(models.map(model => model.toLowerCase()))];
-    store.set(scheduleConfigKey, { cron, models: normalized, accountIds: accountIds === null ? null : [...new Set(accountIds)],
-      enabledAt: cron ? (saved.cron === cron ? saved.enabledAt : now()) : null });
+    const ids = accountIds === null ? null : [...new Set(accountIds)];
+    store.set(scheduleConfigKey, { cron, models: normalized, accountIds: ids,
+      enabledAt: cron ? (saved.cron === cron && JSON.stringify(saved.accountIds) === JSON.stringify(ids) ? saved.enabledAt : now()) : null });
   }
+
+  const snapshotAccounts = async () => (await catalog('codex')).filter(officialAccount).map(account => account.accountId);
 
   function selectModel(account) {
     const { models } = inspection();
@@ -219,12 +223,21 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
           modelIndex.set(target.accountId, pass + 1);
           return [{ ...target, row: ids[index], pass }];
         }).sort((first, second) => first.pass - second.pass);
-        await boundedScan(queued, signal, provider => {
+        const startedAccounts = new Set();
+        let nextAccountStart = now();
+        await boundedScan(queued, signal, Math.min(12, store.get(concurrencyKey) ?? 12), provider => {
           const rate = cooldown.get(`provider:${provider}`);
           return rate?.strikes >= 2 && rate.until > now() ? 3 : 6;
         }, async target => {
           batch.running.set(target.row, target.provider);
           try {
+            if (!startedAccounts.has(target.accountId)) {
+              const time = now();
+              const startAt = Math.max(time, nextAccountStart);
+              nextAccountStart = startAt + accountStartGap;
+              startedAccounts.add(target.accountId);
+              if (startAt > time) await sleep(startAt - time, signal);
+            }
             const result = await inspect(target, signal);
             if (mode === 'disabled') {
               const recovery = restoring.then(() => guard.recheck(target, result, signal));
@@ -253,7 +266,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     const since = last ? Math.max(enabledAt, Date.parse(last) + 60_000) : enabledAt;
     const slot = currentSlot(now(), cron, since);
     if (slot) start(async signal => targets(await catalog('codex', signal), { models, accountIds }), slot);
-    else guard.run(last && Date.parse(last) >= enabledAt ? last : null);
+    else guard.run(last && Date.parse(last) >= enabledAt ? last : null, accountIds);
   }
 
   function progress() {
@@ -359,6 +372,13 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       if (!page || providerLimit) throw new ProbeError('forbidden');
       return input.enabled === undefined ? { enabled: guard.enabled() } : guard.configure(input.enabled);
     }
+    if (op === 'guardStop') {
+      if (!page || providerLimit) throw new ProbeError('forbidden');
+      if (active || changing || guard.busy()) throw new ProbeError('write_busy');
+      changing = true;
+      try { return { stopped: await guard.confirmStop(input.caseId) }; }
+      finally { changing = false; }
+    }
     if (mode !== undefined) {
       if (providerLimit) throw new ProbeError('forbidden');
       if (op !== 'start' || mode !== 'disabled' ||
@@ -398,7 +418,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
         active: providerLimit ? null : active?.id ?? null, history: store.history(provider),
         scheduled: !providerLimit && Boolean(settings.cron), shareSummary: false,
         blocked: page ? labelsForPage(blocked) : blocked,
-        ...(page ? { progress: progress(), guardEnabled: guard.enabled(), guardHistory: guard.history() } : {}) };
+        ...(page ? { progress: progress(), guardEnabled: guard.enabled(), guardHistory: labelsForPage(guard.history()) } : {}) };
     }
     if (op === 'details' && typeof runId === 'string' && jobId.test(runId) && Number.isSafeInteger(after) && after >= 0 &&
         (status === undefined || outcomes.includes(status))) {
@@ -420,7 +440,9 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       const cron = input.cron.trim().replace(/\s+/g, ' ');
       if (cron && !parseCron(cron)) throw new ProbeError('invalid_cron');
       if (!input.models.every(officialGPT)) throw new ProbeError('invalid_inspection_models');
-      saveInspection(cron, input.models, selectedAccounts);
+      const fixedAccounts = selectedAccounts ?? await snapshotAccounts();
+      if (!accountSelection(fixedAccounts) || cron && !fixedAccounts.length) throw new ProbeError('invalid_inspection_accounts');
+      saveInspection(cron, input.models, fixedAccounts);
       return { cron, models: inspection().models, accountIds: inspection().accountIds };
     }
     if (op === 'rerun' && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds)) {
@@ -437,13 +459,25 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     }
     if (op === 'cancel' && active && active.id === runId) { active.controller.abort(); return { stopped: true }; }
     if (op === 'schedule' && typeof input.enabled === 'boolean') {
-      saveInspection(input.enabled ? settings.cron || defaultCron : '', settings.models);
+      const ids = input.enabled && settings.accountIds === null ? await snapshotAccounts() : settings.accountIds;
+      if (input.enabled && (!accountSelection(ids) || !ids?.length)) throw new ProbeError('invalid_inspection_accounts');
+      saveInspection(input.enabled ? settings.cron || defaultCron : '', settings.models, ids);
       return { enabled: input.enabled };
+    }
+    if (op === 'concurrency' && page) {
+      if (input.limit !== undefined) {
+        if (input.limit !== null && (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 6)) {
+          throw new ProbeError('invalid_concurrency');
+        }
+        store.set(concurrencyKey, input.limit);
+      }
+      return { limit: store.get(concurrencyKey) };
     }
     if (op === 'share' && input.enabled === false) return { enabled: false };
     if (op === 'share' && input.enabled === true) throw new ProbeError('forbidden');
     if (op === 'scheduledResult') return store.latestScheduled();
-    if (op === 'apply' && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds)) return change(input, scope, false);
+    if (op === 'apply' && page && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds) &&
+        input.rowIds.length === 1) return change(input, scope, false);
     if (op === 'restore' && Array.isArray(input.accountIds) && input.accountIds.length > 0 && input.accountIds.length <= 500 &&
         input.accountIds.every(id => typeof id === 'string' && opaqueId.test(id))) return change(input, scope, true);
     throw new ProbeError('invalid_request');

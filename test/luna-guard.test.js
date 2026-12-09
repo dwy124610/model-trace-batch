@@ -34,6 +34,10 @@ function setup() {
   const post=(...events)=>scanner.dispatch({op:'guardIncidents',events});
   return {a,gateway,samples,writes,extra,event,post, get store(){return store},get scanner(){return scanner},
     boot:()=>{store.close();open()}, enable:()=>scanner.dispatch({op:'guardConfig',enabled:true},undefined,true),
+    confirm: async () => {
+      const cases = (await post()).history;
+      return scanner.dispatch({ op: 'guardStop', caseId: cases.at(-1)?.id }, undefined, true);
+    },
     next:async()=>{scanner.tick();await scanner.idle()}, advance:ms=>{time+=ms}, scores:(...ev)=>{round=ev},
     failure:v=>{failure=v}, deny:v=>{denied=v;spare=!v}, close:()=>{store.close();rmSync(dir,{recursive:true,force:true})}};
 }
@@ -45,6 +49,8 @@ test('a disabled-only batch persists its results and restores only the guard-own
     await c.post(c.event('a'));
     c.scores(result(luna), result(luna));
     await c.next();
+    expect(c.writes).toEqual([]);
+    expect(await c.confirm()).toEqual({ stopped: true });
     const extra = (id, enabled, overrides) => ({ ...c.a, accountId:id.repeat(43), pin:'codex/'+id, enabled, ...overrides });
     c.extra.push(extra('b', false), extra('c', true), extra('d', false, { models:['codex/'+luna] }), extra('e', false, { kind:'key' }));
     await expect(c.scanner.dispatch({ op:'start', mode:'disabled' }, 'codex')).rejects.toMatchObject({ code:'forbidden' });
@@ -69,6 +75,7 @@ test('recheck reports an unconfirmed restore and leaves a paused guard stopped',
     await c.post(c.event('a'));
     c.scores(result(luna), result(luna));
     await c.next();
+    await c.confirm();
     const recheck = async () => {
       const {runId} = await c.scanner.dispatch({ op:'start', mode:'disabled' });
       await c.scanner.idle();
@@ -91,7 +98,7 @@ test.each([
   ['upstream_error', 503, 'luna_http_503'],
   ['timeout', undefined, 'luna_timeout'],
   ['invalid_response', undefined, 'luna_request_error'],
-])('a terminal %s probe is Luna, with automatic stop requiring attributed evidence', async (code, status, reason) => {
+])('a terminal %s probe is Luna, with stop offered only after attributed evidence and user confirmation', async (code, status, reason) => {
   const c = setup();
   try {
     await c.enable();
@@ -107,8 +114,11 @@ test.each([
     error.attributed = true;
     await c.post(c.event('b'));
     await c.next();
+    expect(c.writes).toEqual([]);
+    expect((await c.post()).history.at(-1)).toMatchObject({stage:'pending_off', detail:expect.stringContaining('Luna 降智')});
+    await expect(c.scanner.dispatch({op:'guardStop',caseId:(await c.post()).history.at(-1).id})).rejects.toThrow('forbidden');
+    expect(await c.confirm()).toEqual({ stopped: true });
     expect(c.writes).toEqual([false]);
-    expect((await c.post()).history.at(-1)).toMatchObject({stage:'off', detail:expect.stringContaining('Luna 降智')});
   } finally { c.close(); }
 });
 
@@ -117,18 +127,18 @@ test('only two trusted Luna rounds quarantine an official login; replay and rest
     const old=c.event('h');c.advance(10);await c.enable();
     expect((await c.post(old)).history).toHaveLength(0);
     const failed=c.event('a');await c.post(failed,c.event('b'));c.boot();c.scores(result(luna),result('gpt-5.6-luna'));
-    await c.next();expect(c.writes).toEqual([false]);expect(c.samples).toEqual(Array(6).fill(true));
+    await c.next();expect(c.writes).toEqual([]);await c.confirm();expect(c.writes).toEqual([false]);expect(c.samples).toEqual(Array(6).fill(true));
     expect((await c.post(failed)).history).toMatchObject([{stage:'off',detail:expect.stringContaining('99%')}]);
     c.boot();c.advance(60_000);await c.next();expect(c.writes).toEqual([false]);
     await c.scanner.dispatch({op:'schedule',enabled:true});c.advance(4*3600_000);
-    await c.next(); // ordinary scheduled batch skips the disabled login
+    await c.next(); // the selected login is inspected without enabling it
     c.scores(result(other),result(other));await c.next();
     expect(c.samples.slice(-6)).toEqual(Array(6).fill(false));expect(c.writes).toEqual([false,true]);
     expect((await c.post()).history[0].stage).toBe('restored');
     await c.next();expect(c.writes).toHaveLength(2);
   } finally {c.close()}
 });
-test('weak, failed, mixed and manual cases do not change an account; a refused last-seat stop is visible and retried',async()=>{
+test('weak, failed, mixed and manual cases do not change an account; a refused last-seat stop is visible and requires confirmation again',async()=>{
   const c=setup();try{
     await c.enable();
     await expect(c.scanner.dispatch({op:'guardIncidents',events:[]},'codex')).rejects.toThrow('forbidden');
@@ -141,7 +151,9 @@ test('weak, failed, mixed and manual cases do not change an account; a refused l
     expect((await c.post()).history.at(-1).stage).toBe('released');expect(c.writes).toHaveLength(0);
     c.advance(1000);await c.post(c.event('e'));c.deny(true);c.scores(result(luna),result(luna));await c.next();
     expect(c.a.enabled).toBe(true);expect((await c.post()).history.at(-1).stage).toBe('pending_off');
-    c.deny(false);c.advance(61_000);await c.next();expect(c.a.enabled).toBe(false);
+    expect(await c.confirm()).toEqual({ stopped: false });
+    c.deny(false);c.advance(61_000);await c.next();expect(c.a.enabled).toBe(true);
+    expect(await c.confirm()).toEqual({ stopped: true });
     expect((await c.post()).history.at(-1).stage).toBe('off');
   } finally {c.close()}
 });
@@ -154,6 +166,7 @@ test('a refused stop cannot take ownership of a later manual stop across restart
     c.scores(result(luna), result(luna));
     c.deny(true);
     await c.next();
+    await c.confirm();
     expect(c.store.guard.open()[0]).toMatchObject({stage:'pending_off', intent:'refused_stop'});
     c.a.enabled = false;
     c.boot();
@@ -174,6 +187,7 @@ test('turning the guard off freezes a confirmed stop until a new scheduled finge
     await c.post(c.event('a'));
     c.scores(result(luna), result(luna));
     await c.next();
+    await c.confirm();
     await c.scanner.dispatch({op:'guardConfig', enabled:false}, undefined, true);
     await c.scanner.dispatch({op:'schedule', enabled:true});
     c.advance(4 * 3600_000);
@@ -217,11 +231,12 @@ test('taking over an automatically disabled login manually preserves the manual 
     await c.post(c.event('a'));
     c.scores(result(luna),result(luna));
     await c.next();
+    await c.confirm();
     c.scores(result(luna),result(luna));
     const {runId} = await c.scanner.dispatch({op:'start', accountId:c.a.accountId});
     await c.scanner.idle();
     const {rows} = await c.scanner.dispatch({op:'details',runId});
-    await c.scanner.dispatch({op:'apply',runId,rowIds:[rows[0].id]});
+    await c.scanner.dispatch({op:'apply',runId,rowIds:[rows[0].id]},undefined,true);
     c.boot();
     expect(c.store.blocks('codex')).toMatchObject([{accountId:c.a.accountId}]);
     expect((await c.post()).history[0].stage).toBe('released');

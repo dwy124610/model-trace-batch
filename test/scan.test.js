@@ -12,6 +12,7 @@ const managed = (provider, suffix, models, kind = 'key') => ({
   accountId: suffix.repeat(43), provider, nativeId: suffix.repeat(10), pin: `${provider}/${suffix.repeat(10)}`,
   enabled: true, kind, label: `Account ${suffix}`, models,
 });
+const skipDelay = async () => {};
 const output = question => Array.from({ length: question.expected_count }, (_, i) => (i * 133) % 355 + 1).join(', ');
 
 test('bundled reference matches its origin and valid three-challenge scoring', () => {
@@ -68,15 +69,17 @@ describe('batch service', () => {
     const probed = [];
     store.block(accounts[5], now);
     store.confirmBlock(accounts[5].accountId);
-    const config = { store, now: () => now, scorer: () => accepted('gpt-6-luna'), gateway: {
+    const config = { store, sleep: skipDelay, now: () => now, scorer: () => accepted('gpt-6-luna'), gateway: {
       accounts: async () => accounts,
       async probe(target, question) { probed.push(target.accountId); return output(question); },
     } };
-    store.set('officialGPTConfig', { cron: '', models: [], enabledAt: null });
+    store.set('officialGPTConfig', { cron: '0 8 * * *', models: [], enabledAt: now - 86_400_000, accountIds: null });
     let scanner = createScanner(config);
     const page = input => scanner.dispatch(input, undefined, true);
     try {
-      expect((await page({ op: 'inspection' })).accountIds).toBeNull();
+      expect(await page({ op: 'inspection' })).toMatchObject({ accountIds: null, cron: '' });
+      scanner.tick();
+      expect(scanner.idle()).toBeUndefined();
       const preview = await page({ op: 'preview' });
       expect(preview.accounts).toBe(4);
       expect(preview.accountOptions).toEqual([...accounts.slice(0, 3), accounts[5]].map(account => ({ id: account.accountId,
@@ -113,14 +116,20 @@ describe('batch service', () => {
       expect(probed).toHaveLength(12);
       expect(probed.filter(id => id === accounts[5].accountId)).toHaveLength(9);
       expect(accounts[5].enabled).toBe(false);
-      await page({ op: 'inspection', ...saved, accountIds: [] });
+      await expect(page({ op: 'inspection', ...saved, accountIds: [] })).rejects.toMatchObject({ code: 'invalid_inspection_accounts' });
+      await page({ op: 'inspection', ...saved, cron: '', accountIds: [] });
       expect((await page({ op: 'preview' })).total).toBe(0);
       const empty = await page({ op: 'start' }); await scanner.idle();
       expect((await page({ op: 'details', runId: empty.runId })).rows).toHaveLength(0);
       expect(probed).toHaveLength(12);
-      await page({ op: 'inspection', ...saved, accountIds: null });
+      const fixed = await page({ op: 'inspection', ...saved, accountIds: null });
+      expect(fixed.accountIds).toHaveLength(4);
       accounts.push(managed('codex', 'g', ['codex/gpt-6-luna'], 'account'));
-      expect((await page({ op: 'preview' })).accounts).toBe(5);
+      expect((await page({ op: 'preview' })).accounts).toBe(4);
+      now += 86_400_000;
+      scanner.tick(); await scanner.idle();
+      const next = await page({ op: 'scheduledResult' });
+      expect((await page({ op: 'details', runId: next.id })).rows.map(row => row.accountId)).toEqual(fixed.accountIds);
     } finally { store.close(); }
   });
 
@@ -133,7 +142,7 @@ describe('batch service', () => {
       { ...managed('codex', 'd', ['codex/gpt-6-luna'], 'account'), enabled: false },
     ];
     const probed = [];
-    const scanner = createScanner({ store, scorer: () => accepted('gpt-6-luna'), gateway: {
+    const scanner = createScanner({ store, sleep: skipDelay, scorer: () => accepted('gpt-6-luna'), gateway: {
       accounts: async () => accounts,
       async probe(target, question) { probed.push(target.accountId); return output(question); },
     } });
@@ -176,7 +185,7 @@ describe('batch service', () => {
       managed('other', 'c', ['other/gpt-6.1-sol']),
     ];
     const probed = [];
-    const config = { store, now: () => now, scorer: () => accepted('gpt-6.1-sol'), gateway: {
+    const config = { store, sleep: skipDelay, now: () => now, scorer: () => accepted('gpt-6.1-sol'), gateway: {
       accounts: async provider => accounts.filter(account => !provider || account.provider === provider),
       async probe(target, question) { probed.push(target.model); return output(question); },
     } };
@@ -208,7 +217,7 @@ describe('batch service', () => {
     const exhausted = managed('codex', 'a', ['codex/gpt-6-luna', 'codex/gpt-6-sol'], 'account');
     const available = managed('codex', 'b', ['codex/gpt-6-luna'], 'account');
     const attempts = [];
-    const scanner = createScanner({ store, scorer: () => accepted('gpt-6-luna'), gateway: {
+    const scanner = createScanner({ store, sleep: skipDelay, scorer: () => accepted('gpt-6-luna'), gateway: {
       accounts: async () => [exhausted, available],
       async probe(target, question) {
         attempts.push(target.accountId);
@@ -256,7 +265,8 @@ describe('batch service', () => {
         if (loseWriteResponse) throw new ProbeError('write_unverified');
       },
     };
-    const scanner = createScanner({ gateway, store, now: () => now, scorer: () => accepted('gpt-6-sol') });
+    const starts = [];
+    const scanner = createScanner({ gateway, store, now: () => now, sleep: async ms => { starts.push(ms); }, scorer: () => accepted('gpt-6-sol') });
     await scanner.dispatch({ op: 'schedule', enabled: true });
     scanner.tick();
     expect(scanner.idle()).toBeUndefined();
@@ -270,6 +280,7 @@ describe('batch service', () => {
     expect(scheduled.counts.mismatch).toBe(4);
     expect(total).toBe(24);
     expect(highWater).toBe(4);
+    expect(starts).toEqual([15_000, 30_000, 45_000]);
     expect(scanner.summary()).toEqual({ available: false });
     store.set('shareSummary', true);
     await expect(scanner.dispatch({ op: 'share', enabled: true })).rejects.toMatchObject({ code: 'forbidden' });
@@ -277,8 +288,12 @@ describe('batch service', () => {
     const { rows } = await scanner.dispatch({ op: 'details', runId: scheduled.id, status: 'mismatch' });
     expect(rows).toHaveLength(4);
     expect(JSON.stringify(rows)).not.toContain('nativeId');
-    const apply = await scanner.dispatch({ op: 'apply', runId: scheduled.id, rowIds: [rows[0].id, rows[0].id, 9999] });
-    expect(apply.results.map(r => r.status)).toEqual(['blocked', 'duplicate', 'stale']);
+    const block = rowIds => scanner.dispatch({ op: 'apply', runId: scheduled.id, rowIds }, undefined, true);
+    await expect(block([rows[0].id, rows[1].id])).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(scanner.dispatch({ op: 'apply', runId: scheduled.id, rowIds: [rows[0].id] })).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(updates).toHaveLength(0);
+    expect((await block([rows[0].id])).results[0].status).toBe('blocked');
+    expect((await block([9999])).results[0].status).toBe('stale');
     expect(accounts[0].enabled).toBe(false);
     await expect(scanner.dispatch({ op: 'restore', accountIds: [rows[0].accountId] }, 'codex')).rejects.toThrow('forbidden');
     const restore = await scanner.dispatch({ op: 'restore', accountIds: [rows[0].accountId] });
@@ -286,8 +301,8 @@ describe('batch service', () => {
     expect(updates).toEqual([[accounts[0].accountId, false], [accounts[0].accountId, true]]);
     accounts[2].enabled = false;
     loseWriteResponse = true;
-    const partial = await scanner.dispatch({ op: 'apply', runId: scheduled.id, rowIds: [rows[1].id, rows[2].id] });
-    expect(partial.results.map(row => row.status)).toEqual(['failed', 'stale']);
+    expect((await block([rows[1].id])).results[0].status).toBe('failed');
+    expect((await block([rows[2].id])).results[0].status).toBe('stale');
     const restarted = createScanner({ gateway, store, now: () => now });
     expect((await restarted.dispatch({ op: 'state' })).blocked.map(row => row.accountId)).toEqual([accounts[1].accountId]);
     loseWriteResponse = false;
@@ -306,7 +321,7 @@ describe('batch service', () => {
     const allModels = provider => [...models, 'gpt-6.1-sol'].map(model => `${provider}/${model}`);
     const accounts = [managed('codex', 'a', allModels('codex'), 'account'), managed('codex', 'b', allModels('codex')),
       managed('other', 'c', allModels('other'))];
-    const config = { store, now: () => now, scorer: () => accepted('gpt-6-luna'), gateway: {
+    const config = { store, sleep: skipDelay, now: () => now, scorer: () => accepted('gpt-6-luna'), gateway: {
       accounts: async provider => accounts.filter(account => !provider || provider === account.provider),
       probe: async (_, question) => output(question),
     } };
@@ -317,7 +332,7 @@ describe('batch service', () => {
       await expect(page({ op: 'inspection', cron: '60 9 * * *', models })).rejects.toMatchObject({ code: 'invalid_cron' });
       await expect(page({ op: 'inspection', cron: '15 9 * * *', models: ['unlisted'] }))
         .rejects.toMatchObject({ code: 'invalid_inspection_models' });
-      expect(await page({ op: 'inspection', cron: '15,45 9 * * 1-5', models })).toEqual({ cron: '15,45 9 * * 1-5', models, accountIds: null });
+      expect(await page({ op: 'inspection', cron: '15,45 9 * * 1-5', models })).toEqual({ cron: '15,45 9 * * 1-5', models, accountIds: [accounts[0].accountId] });
       await expect(page({ op: 'preview', provider: 'other' })).rejects.toMatchObject({ code: 'invalid_selection' });
       expect((await page({ op: 'preview' })).supported).toBe(2);
       const manual = await page({ op: 'start', official: true });
@@ -325,7 +340,7 @@ describe('batch service', () => {
       const manualDetails = await page({ op: 'details', runId: manual.runId });
       expect(manualDetails.rows.map(row => [row.accountId, row.expected])).toEqual(models.map(model => [accounts[0].accountId, model]));
       scanner = createScanner(config);
-      expect(await page({ op: 'inspection' })).toEqual({ cron: '15,45 9 * * 1-5', models, accountIds: null });
+      expect(await page({ op: 'inspection' })).toEqual({ cron: '15,45 9 * * 1-5', models, accountIds: [accounts[0].accountId] });
       now = Date.parse('2026-12-09T09:48:00+08:00');
       scanner.tick();
       await scanner.idle();
@@ -363,7 +378,7 @@ describe('batch service', () => {
     let release;
     const gate = new Promise(resolve => { release = resolve; });
     const requests = [];
-    const scanner = createScanner({ store, scorer: () => accepted('gpt-6-luna'), gateway: { accounts: async () => accounts,
+    const scanner = createScanner({ store, sleep: skipDelay, scorer: () => accepted('gpt-6-luna'), gateway: { accounts: async () => accounts,
       async probe(target, question) { requests.push(target.accountId); await gate; return output(question); },
     } });
     const page = input => scanner.dispatch(input, undefined, true);
@@ -391,7 +406,7 @@ describe('batch service', () => {
     const limited = new Set(accounts.slice(0, 2).map(account => account.accountId));
     let now = Date.now(), release;
     const gate = new Promise(resolve => { release = resolve; });
-    const scanner = createScanner({ store, now: () => now, scorer: () => accepted('gpt-6-luna'), gateway: {
+    const scanner = createScanner({ store, sleep: skipDelay, now: () => now, scorer: () => accepted('gpt-6-luna'), gateway: {
       accounts: async () => accounts,
       async probe(target, question) {
         if (limited.has(target.accountId)) throw Object.assign(new ProbeError('rate_limited', 429, 120_000), { probe: true });
@@ -416,7 +431,7 @@ describe('batch service', () => {
     const accounts = [managed('codex', 'a', ['codex/gpt-6-luna', 'codex/gpt-6-sol'], 'account'),
       managed('codex', 'b', ['codex/gpt-6-luna', 'codex/gpt-6-sol'], 'account')];
     let probes = [];
-    const scanner = createScanner({ store,
+    const scanner = createScanner({ store, sleep: skipDelay,
       scorer: () => ({ accepted: null, candidate: 'gpt-6-sol', score: 0.54, reason: 'insufficient_margin_over_rival' }),
       gateway: { accounts: async () => accounts, async probe(target, question) {
         probes.push([target.accountId, target.model]);
@@ -457,7 +472,7 @@ describe('batch service', () => {
       { provider: 'codex', id: 'full-key-reference', pin: 'codex/full-key-reference', kind: 'key', key: 'synthetic-should-not-be-returned', on: false },
     ];
     const gateway = createGateway({ url: '127.0.0.1:3425', secret: 'fixture', fetcher: async () => Response.json({ data: entries }) });
-    const scanner = createScanner({ store, gateway });
+    const scanner = createScanner({ store, sleep: skipDelay, gateway });
     const page = input => scanner.dispatch(input, undefined, true);
     try {
       const accounts = await gateway.accounts();

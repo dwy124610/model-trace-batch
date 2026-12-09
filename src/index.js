@@ -1,12 +1,12 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { constants, chmodSync, lstatSync, mkdirSync, openSync, closeSync, fstatSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { constants, chmodSync, lstatSync, mkdirSync, openSync, closeSync, fstatSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { createGateway, ProbeError } from './gateway.js';
 import { createScanner } from './scan.js';
 import { createStore } from './store.js';
 
 const token = () => randomBytes(32).toString('base64url');
-const matches = (presented, known) => typeof presented === 'string' && /^[a-z0-9_-]{43}$/i.test(presented) &&
+const matches = (presented, known) => known?.length === 43 && typeof presented === 'string' && /^[a-z0-9_-]{43}$/i.test(presented) &&
   timingSafeEqual(Buffer.from(presented), Buffer.from(known));
 
 function writePrivate(path, data) {
@@ -34,7 +34,7 @@ const assets = {
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 
-export function serveModelTrace({ port, scanner, fullToken = token(), summaryToken = token() }) {
+export function serveModelTrace({ port, scanner, fullToken, summaryToken }) {
   const pageToken = token();
   const origin = `http://127.0.0.1:${port}`;
   const headers = {
@@ -95,9 +95,9 @@ export function serveModelTrace({ port, scanner, fullToken = token(), summaryTok
 }
 
 let server;
-function start(directory, port, remaining) {
+function start(directory, port, mobileBridge, remaining) {
   if (server) return;
-  const later = () => { if (remaining > 0) setTimeout(() => start(directory, port, remaining - 1), 500).unref(); };
+  const later = () => { if (remaining > 0) setTimeout(() => start(directory, port, mobileBridge, remaining - 1), 500).unref(); };
   let gateway;
   try { gateway = JSON.parse(readFileSync(join(directory, 'gateway.json'), 'utf8')); }
   catch { later(); return; }
@@ -113,8 +113,8 @@ function start(directory, port, remaining) {
     if (!readPrivate(secretPath)) writePrivate(secretPath, token());
     const adminKey = process.env.MAGPIE_MODEL_TRACE_ADMIN_KEY ?? readPrivate(join(folder, 'admin-key'));
     const host = createGateway({ url: gateway.addr || '127.0.0.1:3425', adminKey, secret: readPrivate(secretPath) });
-    const fullToken = token();
-    const summaryToken = token();
+    const fullToken = mobileBridge ? token() : undefined;
+    const summaryToken = mobileBridge ? token() : undefined;
     let scanner;
     // Take the one service port before recovering persisted runs.
     server = serveModelTrace({ port, fullToken, summaryToken, scanner: {
@@ -123,8 +123,11 @@ function start(directory, port, remaining) {
     } });
     store = createStore(join(folder, 'history.sqlite'));
     scanner = createScanner({ gateway: host, store });
-    writePrivate(join(folder, 'mobile-v1.json'), JSON.stringify({ version: 1, port, key: fullToken }));
-    writePrivate(join(folder, 'summary-v1.json'), JSON.stringify({ version: 1, port, key: summaryToken }));
+    for (const [name, key] of [['mobile-v1.json', fullToken], ['summary-v1.json', summaryToken]]) {
+      const path = join(folder, name);
+      if (key) writePrivate(path, JSON.stringify({ version: 1, port, key }));
+      else rmSync(path, { force: true });
+    }
     function poll() {
       try { scanner.tick(); }
       catch { console.error('Model fingerprints could not schedule the next batch.'); }
@@ -145,7 +148,7 @@ export default {
   async server(input, options = {}) {
     const port = Number(options.port ?? 45676);
     if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
-      setTimeout(() => start(input.directory || process.cwd(), port, 24), 0).unref();
+      setTimeout(() => start(input.directory || process.cwd(), port, options.mobileBridge === true, 24), 0).unref();
     }
     return {};
   },

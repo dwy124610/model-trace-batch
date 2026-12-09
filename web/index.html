@@ -64,6 +64,12 @@
       </details>
       <p class="muted account-help">换页和筛选保留已选账号。未启用账号仍可检测。</p>
       <p id="estimate" class="muted">正在读取可检测范围…</p>
+      <div class="toolbar">
+        <label class="field">并发账号上限
+          <input id="concurrency" type="number" min="1" max="6" step="1" placeholder="默认 6" disabled>
+        </label>
+        <button id="saveConcurrency" type="button" disabled>保存并发设置</button>
+      </div>
       <div id="liveScan" class="live-scan" hidden>
         <div id="liveSummary" class="live-summary" role="status"></div>
         <progress id="liveBar" aria-label="检测进度"></progress>
@@ -73,19 +79,20 @@
       <div class="inspection">
         <div>
           <h3>官方 ChatGPT 巡检</h3>
-          <p id="cronHelp" class="muted">自动巡检使用保存的账号和模型。Cron 留空时仅手动检测。</p>
+          <p id="cronHelp" class="muted">填写并保存 Cron 才会自动巡检。巡检仅使用保存时选中的账号和模型。</p>
         </div>
         <div class="toolbar">
           <label class="field">巡检时间（北京时间）
-            <input id="cron" type="text" maxlength="128" placeholder="0 8,12,18 * * *" aria-describedby="cronHelp" autocomplete="off" spellcheck="false" disabled>
+            <input id="cron" type="text" maxlength="128" placeholder="留空关闭" aria-describedby="cronHelp" autocomplete="off" spellcheck="false" disabled>
           </label>
           <button id="saveInspection" type="button" disabled>保存巡检设置</button>
         </div>
       </div>
       <div class="guard-settings">
-        <label class="account-select-all"><input id="lunaGuard" type="checkbox" disabled>启用 Luna 自动处置</label>
-        <p class="muted">复检确认正常后，系统只自动恢复此前由它隔离的账号。</p>
+        <label class="account-select-all"><input id="lunaGuard" type="checkbox" disabled>启用 Luna 异常复核</label>
+        <p class="muted">由 Magpie Mobile 自用桥接提供异常事件。停用账号需要逐个确认。</p>
         <p id="guardHistory" class="muted" aria-live="polite"></p>
+        <ul id="guardActions" class="blocked-list"></ul>
       </div>
     </section>
 
@@ -128,5 +135,14 @@
       <ul id="blocked" class="blocked-list"></ul>
     </section>
   </main>
+  <dialog id="confirmAccount" class="card" aria-labelledby="confirmTitle">
+    <h2 id="confirmTitle">停用账号</h2>
+    <p id="confirmAccountLabel"></p>
+    <p>停用后，该账号的所有模型将退出正常路由。</p>
+    <div class="toolbar">
+      <button id="skipAccount" type="button" autofocus>取消</button>
+      <button id="stopAccount" class="danger" type="button">确认停用</button>
+    </div>
+  </dialog>
 </body>
 </html>

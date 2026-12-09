@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -9,6 +9,8 @@ import { challenges, sample } from '../src/probes.js';
 const magpie = process.env.MODEL_TRACE_MAGPIE_TEST_BIN;
 if (!magpie) throw new Error('Set MODEL_TRACE_MAGPIE_TEST_BIN to the Magpie executable');
 const repo = resolve(import.meta.dir, '..');
+const spec = process.env.MODEL_TRACE_MAGPIE_TEST_SPEC ?? repo;
+const mobileBridge = process.env.MODEL_TRACE_MAGPIE_TEST_MOBILE === '1';
 const scratch = mkdtempSync(join(tmpdir(), 'magpie-modeltrace-'));
 const directory = join(scratch, 'config/magpie');
 mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -62,19 +64,19 @@ try {
   const dataDir = join(directory, 'model-trace-batch');
   mkdirSync(dataDir, { mode: 0o700 });
   writeFileSync(join(dataDir, 'admin-key'), adminKey, { mode: 0o600 });
-  await cli(['plugin', 'add', repo]);
-  await cli(['plugin', 'options', repo, JSON.stringify({ port: pagePort })]);
+  await cli(['plugin', 'add', spec]);
+  await cli(['plugin', 'options', spec, JSON.stringify({ port: pagePort, mobileBridge })]);
   serving = Bun.spawn([magpie, 'serve'], { env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
   const page = `http://127.0.0.1:${pagePort}`;
-  let endpoint;
+  let html;
   for (let attempt = 0; attempt < 140; attempt++) {
     try {
-      endpoint = JSON.parse(readFileSync(join(dataDir, 'mobile-v1.json'), 'utf8'));
-      if ((await fetch(page)).ok) break;
+      const response = await fetch(page);
+      if (response.ok) { html = await response.text(); break; }
     } catch { /* The Magpie host starts the service asynchronously. */ }
     await Bun.sleep(100);
   }
-  assert(endpoint, 'Plugin must load in the native Magpie host');
+  assert(html, 'Plugin must load in the native Magpie host');
   const gateway = createGateway({ url: gatewayUrl, adminKey, secret: 'synthetic-trace-session' });
   const accounts = await gateway.accounts('modeltrace-fixture', false);
   assert.equal(accounts.length, 2);
@@ -89,21 +91,35 @@ try {
     'Native pinning must probe a disabled account without enabling it');
   assert.equal((await gateway.accounts('modeltrace-fixture', false)).find(account => account.accountId === disabled.accountId).enabled, false);
   assert.equal(await gateway.update(disabled, true), true);
-  async function mobile(input, status = 200) {
-    const response = await fetch(page + '/v1/mobile', { method: 'POST', headers: {
-      'Content-Type': 'application/json', 'X-ModelTrace-Service': endpoint.key,
-    }, body: JSON.stringify({ input }) });
+  const descriptor = join(dataDir, 'mobile-v1.json');
+  assert.equal(existsSync(descriptor), mobileBridge);
+  const endpoint = mobileBridge ? JSON.parse(readFileSync(descriptor, 'utf8')) : { key: 'a'.repeat(43) };
+  const mobileState = await fetch(page + '/v1/mobile', { method: 'POST', headers: {
+    'Content-Type': 'application/json', 'X-ModelTrace-Service': endpoint.key,
+  }, body: JSON.stringify({ input: {op: 'state'} }) });
+  assert.equal(mobileState.status, mobileBridge ? 200 : 403);
+  if (mobileBridge) assert.equal((await mobileState.json()).manage, true);
+  const pageKey = html.match(/name="modeltrace-page" content="([\w-]{43})"/)?.[1];
+  assert(pageKey, 'The page must receive its own service key');
+  async function desktop(input, status = 200) {
+    const response = await fetch(page + '/v1/page', { method: 'POST', headers: {
+      'Content-Type': 'application/json', 'X-ModelTrace-Page': pageKey, Origin: 'null',
+    }, body: JSON.stringify(input) });
     assert.equal(response.status, status);
     return response.json();
   }
-  assert.equal((await mobile({ op: 'state' })).manage, true);
-  assert.deepEqual(await mobile({ op: 'start', provider: 'modeltrace-fixture', model }, 400), { error: 'invalid_selection' });
-  assert.equal((await mobile({ op: 'preview' })).total, 0);
+  assert.equal((await desktop({ op: 'state' })).manage, true);
+  assert.deepEqual(await desktop({ op: 'start', provider: 'modeltrace-fixture', model }, 400), { error: 'invalid_selection' });
+  assert.equal((await desktop({ op: 'preview' })).total, 0);
+  assert.deepEqual(await desktop({ op: 'inspection' }), { cron: '', models: [], accountIds: null });
+  const inspected = { cron: '', models: ['gpt-6-luna'], accountIds: [] };
+  assert.deepEqual(await desktop({ op: 'inspection', ...inspected }), inspected);
+  assert.deepEqual(await desktop({ op: 'inspection' }), inspected);
   seen.clear();
-  const { runId } = await mobile({ op: 'start' });
+  const { runId } = await desktop({ op: 'start' });
   let detail;
   for (let attempt = 0; attempt < 70; attempt++) {
-    detail = await mobile({ op: 'details', runId });
+    detail = await desktop({ op: 'details', runId });
     if (detail.run?.status !== 'running') break;
     await Bun.sleep(100);
   }
@@ -111,23 +127,13 @@ try {
   assert.equal(detail.rows.length, 0);
   assert.equal(detail.run.reason, 'no_targets');
   assert.equal(seen.size, 0, 'The plugin must not probe API keys or other providers');
-  const html = await (await fetch(page)).text();
-  const pageKey = html.match(/name="modeltrace-page" content="([\w-]{43})"/)?.[1];
-  assert(pageKey, 'The page must receive its own service key');
-  async function desktop(input) {
-    const response = await fetch(page + '/v1/page', { method: 'POST', headers: {
-      'Content-Type': 'application/json', 'X-ModelTrace-Page': pageKey, Origin: 'null',
-    }, body: JSON.stringify(input) });
-    assert(response.ok);
-    return response.json();
-  }
   const preview = await desktop({ op: 'preview' });
   assert.equal(preview.total, 0);
   assert.deepEqual(preview.modelOptions, []);
   assert.deepEqual(preview.accountOptions, []);
   const named = await desktop({ op: 'details', runId });
   assert.equal(named.rows.length, 0);
-  console.log('Verified native pinning while disabled without enabling the account, disable/restore readbacks, and exclusion of non-ChatGPT API keys.');
+  console.log(`Verified native installation, page settings, disabled-account pinning, disable/restore readbacks, excluded API keys, and mobile bridge ${mobileBridge ? 'opt-in' : 'off by default'}.`);
 } finally {
   upstream.stop(true);
   if (serving) { serving.kill(); await serving.exited; }

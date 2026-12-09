@@ -11,7 +11,7 @@ const recovered = ({status, evidence = []}) => ['match','mismatch'].includes(sta
   evidence.every(e => credible(e) && !luna(e.accepted));
 const explanation = {
   queued: '已排队', checking: '正在定向检测', clear: '检测未确认 Luna', inconclusive: '未取得可执行的指纹结论',
-  pending_off: '待停用，仍可能接收请求', off: '已回读确认停用', restored: '已回读确认恢复', released: '自动处置已解除',
+  pending_off: '建议停用，等待用户确认', off: '已回读确认停用', restored: '已回读确认恢复', released: 'Luna 复核已关闭',
 };
 
 export function guardJournal(db) {
@@ -49,7 +49,7 @@ export function guardJournal(db) {
     history(page = false) {
       return db.query('SELECT * FROM guard_cases ORDER BY updated DESC, rowid DESC LIMIT 100').all().reverse().map(r => ({
         id:r.id, accountPin:r.accountPin, model:r.model, statusCode:r.statusCode, at:r.at,
-        stage:r.stage, updatedAt:new Date(r.updated).toISOString(), ...(page ? {label:r.label ?? '待核实账号'} : {}),
+        stage:r.stage, updatedAt:new Date(r.updated).toISOString(), ...(page ? {accountId:r.accountId, label:r.label ?? '待核实账号'} : {}),
         detail:[explanation[r.stage],r.probeModel,r.proof,r.stopped ? '确认停用时间 '+new Date(r.stopped).toISOString() : null,r.followup].filter(Boolean).join(' · ').slice(0,550),
       }));
     },
@@ -123,7 +123,6 @@ export function createLunaGuard({store, gateway, inspect, selectModel, now}) {
       stillEnabled();
       if (!fresh?.enabled || manual(fresh)) { update(c,'released',{proof,followup:'检测期间账号已停用或移除'}); return; }
       update(c,'pending_off',{proof,lastSlot:slot || null,lastTry:0});
-      await write({...c,stage:'pending_off'},fresh,false);
       return;
     }
     if (c.intent === 'restore' && a.enabled) { update(c,'restored',{intent:null}); return; }
@@ -152,17 +151,15 @@ export function createLunaGuard({store, gateway, inspect, selectModel, now}) {
       } else update(c,c.stage,{lastSlot:slot,followup,lastTry:now()});
       return;
     }
-    if (c.stage === 'pending_off' && a.enabled && now()-c.lastTry >= 60_000) {
-      const peers = await gateway.accounts('codex',false);
-      if (c.intent === 'refused_stop' && !peers.some(p => p.kind === 'account' && p.accountId !== a.accountId && p.enabled)) return;
-      await write(c,a,false);
-    }
   }
-  function run(slot) {
+  function run(slot, accountIds) {
     if (task || !enabledAt()) return;
     const cases = journal.open(), current = now();
-    const candidate = cases.find(c => c.lastTry === 0 || current - c.lastTry >= 60_000 ||
-      (['off','pending_off'].includes(c.stage) && slot && c.lastSlot !== slot && Date.parse(slot) > Date.parse(c.at) && current-c.lastTry >= 15_000));
+    const candidate = cases.find(c => {
+      if (['queued','checking'].includes(c.stage) || c.intent === 'stop' || c.intent === 'restore') return current - c.lastTry >= 60_000;
+      return ['off','pending_off'].includes(c.stage) && accountIds?.includes(c.accountId) && slot &&
+        c.lastSlot !== slot && Date.parse(slot) > Date.parse(c.at) && current-c.lastTry >= 15_000;
+    });
     if (!candidate) return;
     controller = new AbortController();
     journal.attempted(candidate.id,current);
@@ -176,6 +173,14 @@ export function createLunaGuard({store, gateway, inspect, selectModel, now}) {
   return {
     busy:()=>Boolean(task), idle:()=>task, stop:()=>controller?.abort(),
     enabled:()=>!!enabledAt(), history:()=>journal.history(true), run,
+    async confirmStop(id) {
+      if (!gateway.canManage) throw new ProbeError('admin_required');
+      const c = journal.open().find(item => item.id === id && item.stage === 'pending_off');
+      if (!c || !enabledAt()) throw new ProbeError('invalid_selection');
+      const account = await accountFor(c);
+      if (!account?.enabled || account.accountId !== c.accountId || manual(account)) throw new ProbeError('invalid_selection');
+      return Boolean(await write(c, account, false));
+    },
     recheckModel(account) {
       const model = isolated(account)?.probeModel;
       return model && account.models.includes(model) && officialGPT(model) && !luna(expectedModel(model)) ? model : undefined;

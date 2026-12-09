@@ -56,6 +56,9 @@ h1 { font-size: clamp(23px, 3vw, 29px); line-height: 1.25; letter-spacing: -.02e
 h2 { font-size: 19px; line-height: 1.35; margin-bottom: 14px }
 h3 { font-size: 15px }
 .card { padding: 20px; margin: 0 0 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 15px; box-shadow: var(--shadow) }
+#confirmAccount { margin: auto; width: min(440px, calc(100% - 32px)); color: var(--text); overflow-wrap: anywhere }
+#confirmAccount p { margin-bottom: 12px }
+#confirmAccount::backdrop { background: #0008 }
 .notice { width: 100%; padding: 9px 13px; border-radius: 9px; background: var(--soft); overflow-wrap: anywhere }
 .muted { color: var(--muted); font-size: 13px }
 #estimate, #progress { margin-top: 10px }

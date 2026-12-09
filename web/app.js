@@ -6,7 +6,8 @@ const reasons = { rate_limited: '账号限流', forbidden: '权限不足', timeo
   admin_required: '本机尚未配置管理网关键', invalid_sample: '有效数字样本不足', repeat_unconfirmed: '复测未确认差异',
   outside_library_or_incompatible: '库外或条件不兼容', insufficient_margin_over_rival: '近似候选难区分',
   below_absolute_probability_floor: '相似度不足', gateway_unavailable: '网关暂不可用', no_targets: '暂无可检测账号',
-  invalid_cron: '请填写有效的五字段 Cron 表达式，例如 0 8,12,18 * * *。',
+  invalid_cron: '请填写有效的五字段 Cron 表达式。',
+  invalid_inspection_accounts: '开启巡检前，请先选择要检查的账号。', invalid_concurrency: '并发上限须为 1 到 6 的整数。',
   invalid_inspection_models: '开启自动巡检时，请选择至少一个有参考指纹的 GPT 模型，或选择全部模型。',
   run_busy: '当前有检测或账号操作正在进行，请稍后再试。', invalid_selection: '检测范围无效，请重新选择。',
   host_restarted: 'Magpie 已重启', cancelled: '手动停止' };
@@ -161,6 +162,7 @@ async function preview() {
     if (revision !== previewRevision) return;
     modelOptions = data.modelOptions;
     accountOptions = data.accountOptions;
+    if (selectedAccounts === null) selectedAccounts = new Set(accountOptions.map(account => account.id));
     accountsLoaded = true;
     drawAccounts();
     el('model').disabled = false;
@@ -377,6 +379,26 @@ async function refresh() {
   const guardHistory = (state.guardHistory ?? []).slice(-3).reverse()
     .map(item => `${format.format(Date.parse(item.updatedAt))} · ${item.label} · ${item.detail}`).join(' ｜ ');
   if (el('guardHistory').textContent !== guardHistory) el('guardHistory').textContent = guardHistory;
+  if (state.manage !== previous?.manage || state.guardEnabled !== previous?.guardEnabled ||
+      JSON.stringify(state.guardHistory) !== JSON.stringify(previous?.guardHistory)) {
+    const pending = state.manage && state.guardEnabled ? (state.guardHistory ?? []).filter(item => item.stage === 'pending_off') : [];
+    el('guardActions').replaceChildren(...pending.map(entry => {
+      const item = document.createElement('li');
+      const description = document.createElement('span');
+      description.textContent = entry.label;
+      appendDetail(description, entry.detail);
+      const button = document.createElement('button');
+      button.type = 'button'; button.textContent = '停用账号';
+      button.onclick = () => perform(async () => {
+        if (!await confirmAccount(entry.label)) return;
+        const { stopped } = await send('guardStop', { caseId: entry.id });
+        notice(stopped ? '账号已停用。' : '未能确认停用，请检查本机状态。');
+        await preview(); await refresh(); await details();
+      });
+      item.append(description, button);
+      return item;
+    }));
+  }
   if (stopping !== state.active) stopping = '';
   drawProgress(state.progress);
   const history = el('history');
@@ -418,6 +440,19 @@ function perform(action) {
     finally { busy = false; updateActions(); }
   });
 }
+
+function confirmAccount(label) {
+  const dialog = el('confirmAccount');
+  el('confirmAccountLabel').textContent = label;
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'stop'), { once: true });
+    dialog.returnValue = '';
+    dialog.showModal();
+  });
+}
+
+el('skipAccount').onclick = () => el('confirmAccount').close();
+el('stopAccount').onclick = () => el('confirmAccount').close('stop');
 
 async function openRun(id) {
   el('status').value = '';
@@ -509,13 +544,9 @@ el('clearAccountSelection').onclick = () => {
 el('allAccounts').onchange = () => {
   const checked = el('allAccounts').checked;
   const matches = matchingAccounts();
-  if (checked && accountStatus === 'all' && !el('accountQuery').value.trim()) {
-    selectedAccounts = null;
-  } else {
-    selectedAccounts ??= new Set(accountOptions.map(account => account.id));
-    for (const { id } of matches) {
-      if (checked) selectedAccounts.add(id); else selectedAccounts.delete(id);
-    }
+  selectedAccounts ??= new Set(accountOptions.map(account => account.id));
+  for (const { id } of matches) {
+    if (checked) selectedAccounts.add(id); else selectedAccounts.delete(id);
   }
   drawAccounts();
   safe(preview);
@@ -543,6 +574,13 @@ el('saveInspection').onclick = () => {
   });
 };
 el('start').onclick = () => runScan(scope());
+el('saveConcurrency').onclick = () => perform(async () => {
+  const field = el('concurrency');
+  if (!field.reportValidity()) return;
+  const { limit } = await send('concurrency', { limit: field.value === '' ? null : field.valueAsNumber });
+  field.value = limit ?? '';
+  notice('并发设置已保存。');
+});
 el('recheck').onclick = () => runScan({ mode: 'disabled' });
 el('lunaGuard').onchange = () => {
   const enabled = el('lunaGuard').checked;
@@ -572,15 +610,27 @@ el('all').onchange = () => {
 };
 el('rerun').onclick = () => runReview(shown.filter(row => selected.has(row.id) && canReview(row)).map(row => row.id));
 el('block').onclick = () => perform(async () => {
-  const rowIds = shown.filter(row => selected.has(row.id) && canBlock(row)).map(row => row.id);
-  const { results } = await send('apply', { runId: selectedRun, rowIds });
-  rowIds.forEach(id => selected.delete(id));
-  notice(`已确认屏蔽 ${results.filter(row => row.status === 'blocked').length} 个账号，${results.filter(row => ['stale', 'failed'].includes(row.status)).length} 项需核查。`);
+  const runId = selectedRun;
+  const rows = shown.filter(row => selected.has(row.id) && canBlock(row));
+  const accounts = new Map(rows.map(row => [row.accountId, row]));
+  let stopped = 0, failed = 0;
+  for (const row of accounts.values()) {
+    if (!await confirmAccount(row.label)) break;
+    const { results } = await send('apply', { runId, rowIds: [row.id] });
+    if (results[0]?.status === 'blocked') {
+      stopped++;
+      for (const entry of rows) if (entry.accountId === row.accountId) selected.delete(entry.id);
+    } else failed++;
+  }
+  notice(`已确认屏蔽 ${stopped} 个账号，${failed} 项需核查。`);
   await preview(); await refresh(); await details();
 });
 
 safe(async () => {
-  savedInspection = await send('inspection');
+  const [inspection, { limit }] = await Promise.all([send('inspection'), send('concurrency')]);
+  savedInspection = inspection;
+  el('concurrency').value = limit ?? '';
+  el('concurrency').disabled = el('saveConcurrency').disabled = false;
   el('cron').value = savedInspection.cron;
   el('cron').disabled = false;
   for (const model of savedInspection.models) chosen.add(model);
