@@ -197,6 +197,11 @@ progress::-moz-progress-bar { background: var(--primary); border-radius: 999px }
 .results-toolbar .field:first-child { flex-basis: 210px }
 .results-toolbar .field:nth-child(2) { flex: 0 1 134px }
 .selection-count { margin-top: 8px; color: var(--primary); font-size: 13px; font-weight: 600 }
+.inspection-report { display: grid; gap: 5px; margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--soft) }
+.inspection-report summary { width: fit-content; padding-block: 6px; cursor: pointer; color: var(--primary); font-weight: 600 }
+.inspection-report li { display: block; overflow-wrap: anywhere }
+.inspection-report button { justify-self: start; margin-top: 5px }
+.inspection-report p:empty { display: none }
 
 #tableRegion { overflow: auto; margin-top: 14px; border: 1px solid var(--border); border-radius: 10px }
 table { width: 100%; border-collapse: collapse; text-align: left }
@@ -216,10 +221,10 @@ input[type="checkbox"] { width: 20px; height: 20px; margin: 0; vertical-align: m
 
 .pill, .connection { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 3px 10px; color: var(--muted); background: var(--soft); white-space: nowrap; font-size: 13px; font-weight: 600 }
 .connection::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
-.connection[data-status="connected"], .pill[data-status="match"] { color: var(--green); background: var(--green-soft) }
+.connection[data-status="connected"], .pill[data-status="match"], .pill[data-status="non_luna"] { color: var(--green); background: var(--green-soft) }
 .pill[data-status="review"] { color: var(--amber); background: var(--amber-soft) }
 .pill[data-status="running"] { color: var(--primary); background: var(--primary-soft) }
-.connection[data-status="unavailable"], .pill[data-status="mismatch"], .pill[data-status="failed"], .pill[data-status="blocked"] { color: var(--red); background: var(--red-soft) }
+.connection[data-status="unavailable"], .pill[data-status="mismatch"], .pill[data-status="failed"], .pill[data-status="luna"], .pill[data-status="blocked"] { color: var(--red); background: var(--red-soft) }
 
 .blocked-list { list-style: none; padding: 0; margin: 0 }
 .blocked-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 7px; overflow-wrap: anywhere }

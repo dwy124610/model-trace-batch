@@ -1,3 +1,5 @@
+import { reportView } from './report.js';
+
 const el = id => document.getElementById(id);
 const key = document.querySelector('meta[name="modeltrace-page"]').content;
 const labels = { pending: '排队中', running: '检测中', match: '与参考一致', mismatch: '建议屏蔽', review: '待复核',
@@ -14,9 +16,12 @@ const reasons = { rate_limited: '账号限流', forbidden: '权限不足', timeo
 const lunaReason = reason => reason === 'luna_timeout' ? '请求达到 120 秒'
   : reason === 'luna_request_error' ? '模型请求报错' : reason?.startsWith('luna_http_') ? 'HTTP ' + reason.slice(10) : '';
 const format = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
+const linkedId = new URL(location.href).searchParams.get('runId');
+let linkedRun = /^[a-f0-9-]{36}$/i.test(linkedId ?? '') ? linkedId : '';
 const chosen = new Set();
 const selected = new Set();
-let state, savedInspection, selectedRun = '', shownRun, shown = [], runningRows = new Set();
+let state, savedInspection, selectedRun = linkedRun, shownRun, shown = [];
+let resultLabels = {}, nextAfter = null;
 let modelOptions = [], supported = 0, pages = 1;
 const accountsPerPage = 25;
 let accountOptions = [], selectedAccounts = null, accountStatus = 'all', accountPage = 1, accountsLoaded = false;
@@ -224,6 +229,8 @@ function appendDetail(element, text) {
   element.append(detail);
 }
 
+const drawReport = reportView(el, send, format, reason => lunaReason(reason) || reasons[reason], appendDetail);
+
 function cell(row, value, detail, className = 'wide') {
   const column = row.insertCell();
   column.className = className; column.textContent = value;
@@ -259,18 +266,14 @@ function draw() {
     cell(row, entry.expected ?? (entry.model || '—'), entry.model !== entry.expected && entry.model ? entry.model : undefined);
     const evidence = entry.evidence?.at(-1);
     cell(row, evidence?.candidate ?? '—', evidence ? `评分 ${(evidence.score * 100).toFixed(1)}%` : undefined);
-    const status = runningRows.has(entry.id) ? 'running' : entry.status;
+    const status = entry.resultStatus;
     const anomaly = lunaReason(entry.reason);
-    const lunaFingerprint = status === 'mismatch' && entry.evidence?.length === 2 &&
-      entry.evidence.every(item => /^gpt-[\d.]+-luna$/.test(item.accepted ?? ''));
     const recheck = shownRun?.mode === 'disabled';
     const result = cell(row, '');
     const pill = document.createElement('span');
     pill.className = 'pill';
-    pill.dataset.status = anomaly || lunaFingerprint ? 'failed' : status;
-    pill.textContent = anomaly || lunaFingerprint ? 'Luna 降智' : recheck
-      ? ({ match: '已验证非 Luna', mismatch: '已验证非 Luna', unsupported: '无法复检' }[status] ?? labels[status])
-      : labels[status] ?? '—';
+    pill.dataset.status = status;
+    pill.textContent = resultLabels[status] ?? labels[entry.status] ?? '—';
     result.append(pill);
     if (entry.recovery === 'restored') appendDetail(result, '已恢复');
     else if (entry.recovery === 'restore_unconfirmed') appendDetail(result, '恢复未确认');
@@ -294,13 +297,14 @@ async function details(append = false) {
   const revision = ++detailsRevision;
   const id = selectedRun;
   if (!id) { el('progress').textContent = ''; draw(); return; }
-  const status = el('status').value || undefined;
-  let cursor = append ? shown.at(-1)?.id ?? 0 : 0;
+  const status = el('status').value || 'all';
+  let cursor = append ? nextAfter : 0;
+  if (cursor === null) return;
   const collected = [];
-  let result, loaded = 0;
+  let result, filters, loaded = 0;
   do {
     try {
-      result = await send('details', { runId: id, status, after: cursor });
+      result = await send('details', { runId: id, resultStatus: status, after: cursor });
     } catch (error) {
       if (revision !== detailsRevision || id !== selectedRun) return;
       detailsError = error.name === 'TimeoutError' ? '读取超时，请重新选择批次重试。' : error.message;
@@ -310,35 +314,45 @@ async function details(append = false) {
     }
     if (revision !== detailsRevision || id !== selectedRun) return;
     collected.push(...result.rows);
-    cursor = result.rows.at(-1)?.id;
+    filters ??= result.resultOptions;
+    cursor = result.nextAfter;
     loaded++;
-  } while (!append && loaded < pages && result.rows.length === 60);
+  } while (!append && loaded < pages && cursor !== null);
   shownRun = result.run;
   if (detailsError && el('notice').textContent === detailsError) notice('');
-  detailsError = '';
+  detailsError = shownRun ? '' : '该批次已过保留期或不存在。';
   shown = append ? [...shown, ...collected] : collected;
-  runningRows = new Set(result.runningRowIds);
+  nextAfter = cursor;
+  if (filters) {
+    options(el('status'), filters.map(item => [item.status, item.label]));
+    resultLabels = Object.fromEntries(filters.map(item => [item.status, item.label]));
+  }
   if (append && collected.length) pages++;
-  el('more').hidden = result.rows.length !== 60;
-  if (shownRun) {
+  el('more').hidden = nextAfter === null;
+  if (shownRun && filters) {
     const { counts, total, reason, mode } = shownRun;
-    const summary = mode === 'disabled' ? [`待复核 ${counts.review}`, `请求异常 ${counts.failed}`, `无法复检 ${counts.unsupported}`]
-      : [`建议屏蔽 ${counts.mismatch}`, `待复核 ${counts.review}`, `失败 ${counts.failed}`, `未收录 ${counts.unsupported}`];
+    const summary = filters.filter(item => ['luna', 'mismatch', 'review', 'failed', 'unsupported', 'recheck_unavailable'].includes(item.status))
+      .map(item => `${item.label} ${item.count}`);
     const message = mode === 'disabled' && reason === 'no_targets' ? '没有未启用的官方 ChatGPT 订阅账号' : reasons[reason];
     const text = [labels[shownRun.status], `已处理 ${total - counts.pending}/${total}`, ...summary, message].filter(Boolean).join(' · ');
     if (el('progress').textContent !== text) el('progress').textContent = text;
   }
+  if (!shownRun) el('progress').textContent = detailsError;
+  drawReport(shownRun);
+  if (id === linkedRun && shownRun) el('history').selectedOptions[0].text = batchLabel(shownRun);
   draw();
 }
 
 function selectRun(id) {
   if (id === selectedRun) return;
   selectedRun = id;
+  el('status').value = 'all';
+  drawReport(null);
   resetResults();
 }
 
 function resetResults() {
-  selected.clear(); shown = []; shownRun = null; pages = 1;
+  selected.clear(); shown = []; shownRun = null; pages = 1; nextAfter = null;
   if (detailsError && el('notice').textContent === detailsError) notice('');
   detailsError = '';
   el('progress').textContent = '';
@@ -368,6 +382,8 @@ function drawProgress(progress) {
     return item;
   }));
 }
+
+const batchLabel = run => `${format.format(run.startedAt)} · ${run.mode === 'disabled' ? '未启用复检' : run.origin === 'scheduled' ? '巡检' : '手动'} · ${labels[run.status]}`;
 
 async function refresh() {
   const revision = ++stateRevision;
@@ -402,11 +418,12 @@ async function refresh() {
   if (stopping !== state.active) stopping = '';
   drawProgress(state.progress);
   const history = el('history');
-  options(history, state.history.length ? state.history.map(run => [run.id,
-    `${format.format(run.startedAt)} · ${run.mode === 'disabled' ? '未启用复检' : run.origin === 'scheduled' ? '巡检' : '手动'} · ${labels[run.status]}`]) : [['', '暂无记录']]);
+  const batches = state.history.map(run => [run.id, batchLabel(run)]);
+  if (linkedRun && !batches.some(([id]) => id === linkedRun)) batches.unshift([linkedRun, shownRun ? batchLabel(shownRun) : '指定巡检批次']);
+  options(history, batches.length ? batches : [['', '暂无记录']]);
   if (previous?.active && !state.active && state.history.some(run => run.id === previous.active && run.mode === 'disabled')) safe(preview);
   const latest = state.history[0]?.id ?? '';
-  if (!state.history.some(run => run.id === selectedRun) || (previous?.history[0]?.id === selectedRun && latest !== selectedRun)) {
+  if (!linkedRun && (!state.history.some(run => run.id === selectedRun) || (previous?.history[0]?.id === selectedRun && latest !== selectedRun))) {
     selectRun(latest);
   }
   history.value = selectedRun;
@@ -454,8 +471,17 @@ function confirmAccount(label) {
 el('skipAccount').onclick = () => el('confirmAccount').close();
 el('stopAccount').onclick = () => el('confirmAccount').close('stop');
 
+function clearLinkedRun() {
+  if (!linkedRun) return;
+  linkedRun = '';
+  const url = new URL(location.href);
+  url.searchParams.delete('runId');
+  window.history.replaceState(null, '', url);
+}
+
 async function openRun(id) {
-  el('status').value = '';
+  clearLinkedRun();
+  el('status').value = 'all';
   selectRun(id);
   await refresh();
 }
@@ -595,7 +621,7 @@ el('cancel').onclick = () => perform(async () => {
   stopping = runId;
   await refresh();
 });
-el('history').onchange = () => { selectRun(el('history').value); safe(() => details()); };
+el('history').onchange = () => { clearLinkedRun(); selectRun(el('history').value); safe(() => details()); };
 el('status').onchange = () => { resetResults(); safe(() => details()); };
 el('more').onclick = () => safe(async () => {
   loadingMore = true; el('more').disabled = true;

@@ -4,6 +4,7 @@ import { ProbeError } from './gateway.js';
 import { outcomes } from './store.js';
 import { currentSlot, defaultCron, parseCron } from './cron.js';
 import { createLunaGuard } from './luna-guard.js';
+import { validResultStatus } from './results.js';
 
 export { currentSlot } from './cron.js';
 
@@ -359,7 +360,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
 
   async function dispatch(input, providerLimit, page = false) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ProbeError('invalid_request');
-    const { op, runId, after = 0, model, accountId, status, mode, includeAccounts } = input;
+    const { op, runId, after = 0, model, accountId, status, resultStatus, mode, includeAccounts } = input;
     const provider = input.provider ?? providerLimit;
     if ((provider !== undefined && (typeof provider !== 'string' || !providerId.test(provider) || providerLimit && providerLimit !== provider)) ||
         (model !== undefined && (typeof model !== 'string' || model.length > 230 || !model.includes('/') || provider && !model.startsWith(provider + '/'))) ||
@@ -414,18 +415,29 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       if (!providerLimit) await recoverBlocks();
       const blocked = [...store.blocks(provider), ...(!providerLimit ? guard.blocks() : [])];
       return { version: 1, manage: gateway.canManage && !providerLimit,
-        accountPicker: !providerLimit, disabledRecheck: !providerLimit,
+        accountPicker: !providerLimit, disabledRecheck: !providerLimit, resultViews: !providerLimit,
         active: providerLimit ? null : active?.id ?? null, history: store.history(provider),
         scheduled: !providerLimit && Boolean(settings.cron), shareSummary: false,
         blocked: page ? labelsForPage(blocked) : blocked,
         ...(page ? { progress: progress(), guardEnabled: guard.enabled(), guardHistory: labelsForPage(guard.history()) } : {}) };
     }
     if (op === 'details' && typeof runId === 'string' && jobId.test(runId) && Number.isSafeInteger(after) && after >= 0 &&
-        (status === undefined || outcomes.includes(status))) {
-      const value = store.details(runId, after, provider, status);
+        (status === undefined || outcomes.includes(status)) &&
+        (resultStatus === undefined || status === undefined && validResultStatus(resultStatus))) {
+      if (resultStatus !== undefined && providerLimit) throw new ProbeError('forbidden');
+      const runningRowIds = active?.id === runId ? [...active.running.keys()] : [];
+      const display = resultStatus === undefined ? undefined : { status: resultStatus, running: new Set(runningRowIds) };
+      const value = store.details(runId, after, provider, status, display);
       if (providerLimit && !value.run?.total) throw new ProbeError('invalid_selection');
-      return page ? { ...value, rows: labelsForPage(value.rows),
-        runningRowIds: active?.id === runId ? [...active.running.keys()] : [] } : value;
+      return page ? { ...value, rows: labelsForPage(value.rows), runningRowIds } : value;
+    }
+    if (op === 'inspectionReport' || op === 'inspectionReports') {
+      if (provider || op === 'inspectionReports' && page) throw new ProbeError('forbidden');
+      if (!Number.isSafeInteger(after) || after < 0) throw new ProbeError('invalid_request');
+      if (op === 'inspectionReports') return store.inspectionReports(after);
+      if (typeof runId !== 'string' || !jobId.test(runId)) throw new ProbeError('invalid_request');
+      const value = store.inspectionReport(runId, after);
+      return page ? { ...value, changes: labelsForPage(value.changes) } : value;
     }
     if (op === 'start') return start(async signal => targets(await catalog('codex', signal), scope));
     if (providerLimit || !page && (op === 'inspection' || op === 'rerun')) throw new ProbeError('forbidden');
@@ -483,6 +495,22 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     throw new ProbeError('invalid_request');
   }
 
-  return { dispatch, tick, idle: () => active?.done ?? guard.idle(), stop: () => { active?.controller.abort(); guard.stop(); },
+  async function reports(input) {
+    const { op, runId, after, status, resultStatus } = input ?? {};
+    if (op === 'state') {
+      const history = store.inspectionHistory().map(value => store.details(value.id, Number.MAX_SAFE_INTEGER, 'codex').run);
+      return { version: 1, readOnly: true, resultViews: true, manage: false, accountPicker: false, disabledRecheck: false,
+        active: history.find(run => run.id === active?.id)?.id ?? null, scheduled: Boolean(inspection().cron), history, blocked: [] };
+    }
+    if (op === 'details') {
+      if (typeof runId !== 'string' || !jobId.test(runId)) throw new ProbeError('invalid_request');
+      if (!store.inspectionRun(runId)) return { run: null, rows: [], nextAfter: null };
+      return dispatch({ op, runId, after, status, resultStatus, provider: 'codex' });
+    }
+    if (op === 'inspectionReport' || op === 'inspectionReports') return dispatch({ op, runId, after });
+    throw new ProbeError('forbidden');
+  }
+
+  return { dispatch, reports, tick, idle: () => active?.done ?? guard.idle(), stop: () => { active?.controller.abort(); guard.stop(); },
     summary: () => ({ available: false }) };
 }

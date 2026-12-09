@@ -1,6 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync } from 'node:fs';
+import { inspectionReport } from './inspection-report.js';
 import { guardJournal } from './luna-guard.js';
+import { resultOptions, resultStatus } from './results.js';
 
 export const outcomes = ['pending', 'match', 'mismatch', 'review', 'failed', 'unsupported', 'cancelled', 'interrupted'];
 
@@ -23,6 +25,10 @@ export function createStore(path) {
     );
     CREATE INDEX IF NOT EXISTS rows_run ON rows(runId, id);
     CREATE INDEX IF NOT EXISTS rows_account ON rows(accountId, model, id DESC);
+    CREATE TABLE IF NOT EXISTS inspection_reports (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT, runId TEXT NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+      summary TEXT NOT NULL, changes TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS blocked (
       accountId TEXT PRIMARY KEY, provider TEXT NOT NULL, label TEXT NOT NULL, at INTEGER NOT NULL,
       confirmed INTEGER NOT NULL DEFAULT 1
@@ -51,6 +57,22 @@ export function createStore(path) {
 
   const finishedScheduled = () => get("SELECT * FROM runs WHERE origin = 'scheduled' AND status != 'running' ORDER BY startedAt DESC LIMIT 1");
 
+  function buildReport(value) {
+    const baseline = get(`SELECT * FROM runs WHERE origin = 'scheduled' AND status = 'completed' AND reason IS NULL
+      AND (startedAt < ? OR (startedAt = ? AND rowid < (SELECT rowid FROM runs WHERE id = ?)))
+      AND EXISTS (SELECT 1 FROM rows WHERE rows.runId = runs.id AND provider = 'codex')
+      ORDER BY startedAt DESC, rowid DESC LIMIT 1`, value.startedAt, value.startedAt, value.id);
+    const reportRows = id => all("SELECT accountId, label, model, expected, status, reason, evidence FROM rows WHERE runId = ? AND provider = 'codex' ORDER BY id", id).map(stored);
+    return inspectionReport(value, reportRows(value.id), baseline, baseline ? reportRows(baseline.id) : []);
+  }
+
+  function saveReport(id) {
+    const value = get("SELECT * FROM runs WHERE id = ? AND origin = 'scheduled'", id);
+    if (!value) return;
+    const { summary, changes } = buildReport(value);
+    run('INSERT INTO inspection_reports (runId, summary, changes) VALUES (?, ?, ?)', id, JSON.stringify(summary), JSON.stringify(changes));
+  }
+
   return {
     guard: guardJournal(db),
     close: () => db.close(),
@@ -58,8 +80,10 @@ export function createStore(path) {
     set(key, value) { run('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, JSON.stringify(value)); },
     repair(now) {
       db.transaction(() => {
+        const interrupted = all("SELECT id FROM runs WHERE status = 'running' AND origin = 'scheduled' ORDER BY rowid");
         run("UPDATE rows SET status = 'interrupted', reason = 'host_restarted' WHERE status = 'pending' AND runId IN (SELECT id FROM runs WHERE status = 'running')");
         run("UPDATE runs SET status = 'interrupted', reason = 'host_restarted', finishedAt = ? WHERE status = 'running'", now);
+        for (const { id } of interrupted) saveReport(id);
       })();
     },
     lastSlot() {
@@ -86,7 +110,8 @@ export function createStore(path) {
       db.transaction(() => {
         run("UPDATE rows SET status = ?, reason = ? WHERE runId = ? AND status = 'pending'",
           status === 'cancelled' ? 'cancelled' : 'failed', reason, id);
-        run("UPDATE runs SET status = ?, reason = ?, finishedAt = ? WHERE id = ? AND status = 'running'", status, reason, now, id);
+        const finished = run("UPDATE runs SET status = ?, reason = ?, finishedAt = ? WHERE id = ? AND status = 'running'", status, reason, now, id);
+        if (finished.changes) saveReport(id);
         run('DELETE FROM runs WHERE finishedAt < ?', now - 30 * 86_400_000);
       })();
     },
@@ -95,14 +120,42 @@ export function createStore(path) {
         : all('SELECT * FROM runs ORDER BY startedAt DESC, rowid DESC LIMIT 10');
       return list.map(value => summary(value, provider));
     },
+    inspectionHistory: () => all("SELECT * FROM runs WHERE origin = 'scheduled' ORDER BY startedAt DESC, rowid DESC LIMIT 10"),
+    inspectionRun: id => get("SELECT id FROM runs WHERE id = ? AND origin = 'scheduled'", id),
     progress: id => all("SELECT provider, COUNT(*) AS total, SUM(status != 'pending') AS completed FROM rows WHERE runId = ? GROUP BY provider ORDER BY provider", id),
-    details(id, after, provider, status) {
+    details(id, after, provider, status, display) {
       const [restriction, args] = filter(provider);
-      return {
-        run: summary(get('SELECT * FROM runs WHERE id = ?', id), provider),
-        rows: all(`SELECT rows.*, COALESCE(blocked.confirmed, 0) AS blocked FROM rows LEFT JOIN blocked USING (accountId) WHERE runId = ? AND id > ?${restriction.replace('provider', 'rows.provider')}${status ? ' AND rows.status = ?' : ''} ORDER BY id LIMIT 60`,
-          id, after, ...args, ...(status ? [status] : [])).map(stored),
-      };
+      const value = summary(get('SELECT * FROM runs WHERE id = ?', id), provider);
+      const query = `SELECT rows.*, COALESCE(blocked.confirmed, 0) AS blocked FROM rows LEFT JOIN blocked USING (accountId)
+        WHERE runId = ? AND id > ?${restriction.replace('provider', 'rows.provider')}${status ? ' AND rows.status = ?' : ''} ORDER BY id`;
+      const params = [id, after, ...args, ...(status ? [status] : [])];
+      if (!display) return { run: value, rows: all(`${query} LIMIT 60`, ...params).map(stored) };
+
+      const rows = [];
+      const counts = {};
+      for (const data of db.query(query).iterate(...params)) {
+        const row = stored(data);
+        const kind = resultStatus(row, value.mode, display.running.has(row.id));
+        if (!after) counts[kind] = (counts[kind] ?? 0) + 1;
+        if (rows.length <= 60 && (display.status === 'all' || display.status === kind)) rows.push({ ...row, resultStatus: kind });
+        if (after && rows.length > 60) break;
+      }
+      return { run: value, rows: rows.slice(0, 60), nextAfter: rows.length > 60 ? rows[59].id : null,
+        ...(!after ? { resultOptions: resultOptions(value?.mode, counts, value?.total ?? 0) } : {}) };
+    },
+    inspectionReport(id, after) {
+      const saved = get('SELECT summary, changes FROM inspection_reports WHERE runId = ?', id);
+      const value = saved ? null : get("SELECT * FROM runs WHERE id = ? AND origin = 'scheduled' AND status != 'running'", id);
+      const report = saved ? JSON.parse(saved.summary) : value ? buildReport(value) : null;
+      if (!report) return { report: null, changes: [], nextAfter: null };
+      const changes = saved ? JSON.parse(saved.changes) : report.changes;
+      const end = after + 40;
+      return { report: saved ? report : report.summary, changes: changes.slice(after, end), nextAfter: changes.length > end ? end : null };
+    },
+    inspectionReports(after) {
+      const records = all('SELECT sequence, summary FROM inspection_reports WHERE sequence > ? ORDER BY sequence LIMIT 41', after);
+      const reports = records.slice(0, 40).map(({ sequence, summary }) => ({ sequence, ...JSON.parse(summary) }));
+      return { reports, nextAfter: records.length > 40 ? reports.at(-1).sequence : null };
     },
     actionable(id, rowId, provider, status = 'mismatch') {
       const found = get('SELECT rows.*, runs.bank, runs.status AS runStatus FROM rows JOIN runs ON runs.id = rows.runId WHERE rows.id = ? AND rows.runId = ?', rowId, id);

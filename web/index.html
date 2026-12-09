@@ -105,8 +105,7 @@
           </label>
           <label class="field">结果
             <span class="select-shell"><select id="status">
-              <option value="">全部结果</option><option value="review">待复核</option><option value="mismatch">建议屏蔽</option>
-              <option value="failed">检测失败</option><option value="unsupported">未收录</option><option value="match">与参考一致</option>
+              <option value="all">全部结果</option>
             </select></span>
           </label>
           <div class="actions">
@@ -116,6 +115,17 @@
         </div>
       </div>
       <p id="progress" class="muted" role="status"></p>
+      <section class="inspection-report" id="inspectionReport" aria-labelledby="reportTitle" hidden>
+        <h3 id="reportTitle">巡检报告</h3>
+        <p id="reportStatus" class="muted" role="status"></p>
+        <p id="reportCounts"></p>
+        <details id="reportDetails" hidden>
+          <summary>查看账号和模型变化</summary>
+          <ul id="reportChanges" class="blocked-list"></ul>
+          <button id="reportMore" type="button" hidden>加载更多变化</button>
+        </details>
+        <button id="reportRetry" type="button" hidden>重新读取报告</button>
+      </section>
       <p id="selectedCount" class="selection-count" role="status" hidden></p>
       <div id="tableRegion" tabindex="0" role="region" aria-label="检测结果列表">
         <table>

@@ -31,10 +31,11 @@ function readPrivate(path) {
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/report.js': ['report.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 
-export function serveModelTrace({ port, scanner, fullToken, summaryToken }) {
+export function serveModelTrace({ port, scanner, fullToken, summaryToken, reportsToken }) {
   const pageToken = token();
   const origin = `http://127.0.0.1:${port}`;
   const headers = {
@@ -55,7 +56,7 @@ export function serveModelTrace({ port, scanner, fullToken, summaryToken }) {
         return new Response(null, { status: 204, headers: { ...headers, ...cors, 'Access-Control-Allow-Methods': 'POST',
           'Access-Control-Allow-Headers': 'Content-Type, X-ModelTrace-Page' } });
       }
-      if (pathname === '/v1/summary' || pathname === '/v1/mobile' || pathname === '/v1/page') {
+      if (['/v1/summary', '/v1/mobile', '/v1/page', '/v1/reports'].includes(pathname)) {
         if (request.method !== 'POST') return json({ error: 'method' }, 405);
         if (pathname === '/v1/page') {
           if (from !== null && from !== 'null' && from !== origin) {
@@ -63,13 +64,14 @@ export function serveModelTrace({ port, scanner, fullToken, summaryToken }) {
           }
           if (!matches(request.headers.get('x-modeltrace-page'), pageToken)) return json({ error: 'page_expired' }, 403);
         } else if (from || request.headers.has('sec-fetch-site') || !matches(request.headers.get('x-modeltrace-service'),
-          pathname === '/v1/summary' ? summaryToken : fullToken)) {
+          pathname === '/v1/summary' ? summaryToken : pathname === '/v1/reports' ? reportsToken : fullToken)) {
           return json({ error: 'forbidden' }, 403);
         }
         if (pathname === '/v1/summary') return json(scanner.summary());
         if (!request.headers.get('content-type')?.startsWith('application/json')) return json({ error: 'content_type' }, 415);
         try {
           const body = await request.json();
+          if (pathname === '/v1/reports') return json(await scanner.reports(body?.input));
           return json(await scanner.dispatch(pathname === '/v1/mobile' ? body?.input : body,
             pathname === '/v1/mobile' ? body?.providerLimit : undefined, pathname === '/v1/page'));
         } catch (error) {
@@ -115,15 +117,17 @@ function start(directory, port, mobileBridge, remaining) {
     const host = createGateway({ url: gateway.addr || '127.0.0.1:3425', adminKey, secret: readPrivate(secretPath) });
     const fullToken = mobileBridge ? token() : undefined;
     const summaryToken = mobileBridge ? token() : undefined;
+    const reportsToken = token();
     let scanner;
     // Take the one service port before recovering persisted runs.
-    server = serveModelTrace({ port, fullToken, summaryToken, scanner: {
+    server = serveModelTrace({ port, fullToken, summaryToken, reportsToken, scanner: {
       dispatch: (...args) => scanner?.dispatch(...args) ?? Promise.reject(new ProbeError('gateway_unavailable')),
+      reports: input => scanner?.reports(input) ?? Promise.reject(new ProbeError('gateway_unavailable')),
       summary: () => scanner?.summary() ?? { available: false },
     } });
     store = createStore(join(folder, 'history.sqlite'));
     scanner = createScanner({ gateway: host, store });
-    for (const [name, key] of [['mobile-v1.json', fullToken], ['summary-v1.json', summaryToken]]) {
+    for (const [name, key] of [['mobile-v1.json', fullToken], ['summary-v1.json', summaryToken], ['reports-v1.json', reportsToken]]) {
       const path = join(folder, name);
       if (key) writePrivate(path, JSON.stringify({ version: 1, port, key }));
       else rmSync(path, { force: true });

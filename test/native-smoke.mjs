@@ -99,6 +99,17 @@ try {
   }, body: JSON.stringify({ input: {op: 'state'} }) });
   assert.equal(mobileState.status, mobileBridge ? 200 : 403);
   if (mobileBridge) assert.equal((await mobileState.json()).manage, true);
+  const reportsEndpoint = JSON.parse(readFileSync(join(dataDir, 'reports-v1.json'), 'utf8'));
+  async function reports(op, key = reportsEndpoint.key) {
+    return fetch(page + '/v1/reports', { method: 'POST', headers: {
+      'Content-Type': 'application/json', 'X-ModelTrace-Service': key,
+    }, body: JSON.stringify({ input: { op } }) });
+  }
+  const reportsState = await reports('state');
+  assert.equal(reportsState.status, 200);
+  assert.equal((await reportsState.json()).readOnly, true);
+  assert.equal((await reports('start')).status, 403);
+  assert.equal((await reports('state', endpoint.key)).status, 403);
   const pageKey = html.match(/name="modeltrace-page" content="([\w-]{43})"/)?.[1];
   assert(pageKey, 'The page must receive its own service key');
   async function desktop(input, status = 200) {
@@ -133,7 +144,7 @@ try {
   assert.deepEqual(preview.accountOptions, []);
   const named = await desktop({ op: 'details', runId });
   assert.equal(named.rows.length, 0);
-  console.log(`Verified native installation, page settings, disabled-account pinning, disable/restore readbacks, excluded API keys, and mobile bridge ${mobileBridge ? 'opt-in' : 'off by default'}.`);
+  console.log(`Verified native installation, page settings, disabled-account pinning, disable/restore readbacks, excluded API keys, and read-only reports with the mobile bridge ${mobileBridge ? 'enabled' : 'off'}.`);
 } finally {
   upstream.stop(true);
   if (serving) { serving.kill(); await serving.exited; }
