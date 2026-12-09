@@ -111,6 +111,10 @@ async function details(append = false) {
 async function refresh() {
   const previous = state;
   state = await send('state');
+  el('lunaGuard').disabled = !state.manage;
+  el('lunaGuard').checked = Boolean(state.guardEnabled);
+  el('guardHistory').textContent = (state.guardHistory ?? []).slice(-3).reverse()
+    .map(item => `${format(Date.parse(item.updatedAt))} · ${item.label} · HTTP ${item.statusCode} · ${item.detail}`).join(' ｜ ');
   el('cancel').hidden = !state.active;
   if (state.active) el('start').disabled = true;
   else if (previous?.active) safe(preview);
@@ -169,6 +173,9 @@ el('saveConcurrency').onclick = () => safe(async () => {
 el('history').onchange = () => { selectedRun = el('history').value; selected.clear(); safe(() => details()); };
 el('status').onchange = () => { selected.clear(); safe(() => details()); };
 el('more').onclick = () => safe(() => details(true));
+el('lunaGuard').onchange = () => safe(async () => {
+  try { await send('guardConfig', {enabled: el('lunaGuard').checked}); } finally { await refresh(); }
+});
 el('schedule').onchange = () => safe(async () => { await send('schedule', { enabled: el('schedule').checked }); await refresh(); });
 el('fixedSol').onchange = () => safe(async () => {
   const control = el('fixedSol');

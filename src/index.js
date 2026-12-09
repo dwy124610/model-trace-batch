@@ -70,10 +70,10 @@ export function serveModelTrace({ port, scanner, fullToken = token(), summaryTok
         try {
           const body = await request.json();
           return json(await scanner.dispatch(pathname === '/v1/mobile' ? body?.input : body,
-            pathname === '/v1/mobile' ? body?.providerLimit : undefined));
+            pathname === '/v1/mobile' ? body?.providerLimit : undefined, pathname === '/v1/page'));
         } catch (error) {
           if (error instanceof ProbeError) {
-            const status = ['admin_required', 'forbidden'].includes(error.code) ? 403 : error.code === 'write_busy' ? 409
+            const status = ['admin_required', 'forbidden'].includes(error.code) ? 403 : ['write_busy','run_busy'].includes(error.code) ? 409
               : error.code.startsWith('invalid_') ? 400 : 503;
             return json({ error: error.code }, status);
           }

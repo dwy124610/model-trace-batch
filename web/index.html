@@ -27,6 +27,9 @@
     </section>
     <section aria-labelledby="scheduleTitle">
       <h2 id="scheduleTitle">官方 ChatGPT 巡检</h2>
+      <label class="check"><input id="lunaGuard" type="checkbox" disabled> 业务请求失败后检测 Luna 并自动停用或恢复账号</label>
+      <p class="muted">官方 ChatGPT 账号的请求最终返回 5xx 后，连续两轮高置信度检出 Luna 才会停用。定时巡检确认该账号恢复为非 Luna 后重新启用。</p>
+      <p id="guardHistory" class="muted" aria-live="polite"></p>
       <div class="filters"><label class="check"><input id="schedule" type="checkbox"> 每日 08:00、12:00、18:00（北京时间）</label>
         <label class="check"><input id="fixedSol" type="checkbox" disabled> 手动检测和定时巡检仅验证 GPT-6.1-Sol</label>
         <label class="check"><input id="share" type="checkbox"> 允许已配对的社区版读取巡检摘要</label></div>

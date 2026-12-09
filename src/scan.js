@@ -1,3 +1,4 @@
+import { createLunaGuard } from './luna-guard.js';
 import { randomUUID } from 'node:crypto';
 import { bankVersion, challenges, expectedModel, officialGPT, outcome, sample, score } from './probes.js';
 import { ProbeError } from './gateway.js';
@@ -60,6 +61,12 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
   let changing = false;
   const cooldown = new Map();
   store.repair(now());
+  const guard = createLunaGuard({ store, gateway, now, inspect, selectModel: account => {
+    const configured = store.get('officialGPTConfig')?.models ?? (store.get(fixedSolKey) ? [solModel] : []);
+    const allowed = account.models.filter(ref => officialGPT(ref) && !expectedModel(ref)?.endsWith('-luna'));
+    if (configured.length) return configured.map(id => allowed.find(ref => expectedModel(ref) === id)).find(Boolean);
+    return allowed.find(ref => expectedModel(ref) === solModel) ?? allowed[0];
+  } });
 
   async function targets({ provider, model, accountId, scheduled }) {
     const fixedSol = store.get(fixedSolKey) === true;
@@ -127,6 +134,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
 
   function start(scope, slot = null) {
     if (active) return { runId: active.id, reused: true };
+    if (guard.busy()) throw new ProbeError('run_busy');
     const id = randomUUID();
     const controller = new AbortController();
     const { signal } = controller;
@@ -161,9 +169,11 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
 
   function tick() {
     const enabledAt = store.get(scheduleKey);
-    if (typeof enabledAt !== 'number' || active) return;
+    if (active || changing || guard.busy()) return;
+    if (typeof enabledAt !== 'number') { guard.run(null); return; }
     const slot = currentSlot(now());
     if (Date.parse(slot) >= enabledAt && !store.hasSlot(slot)) start({}, slot);
+    else guard.run(Date.parse(slot) >= enabledAt ? slot : null);
   }
 
   async function recoverBlocks() {
@@ -183,11 +193,11 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
   }
 
   async function change(input, scope, enabled) {
-    if (changing) throw new ProbeError('write_busy');
+    if (changing || guard.busy()) throw new ProbeError('write_busy');
     if (!gateway.canManage) throw new ProbeError('admin_required');
     changing = true;
     try {
-      const blocked = store.blocks(scope.provider);
+      const blocked = [...store.blocks(scope.provider), ...guard.blocks()];
       const candidates = enabled ? input.accountIds.map(accountId => blocked.find(a => a.accountId === accountId))
         : input.rowIds.map(id => store.actionable(input.runId, id, scope.provider));
       const accounts = new Map((await gateway.accounts(scope.provider)).map(account => [account.accountId, account]));
@@ -211,12 +221,11 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
           continue;
         }
         try {
-          if (account.enabled !== enabled) {
-            if (!enabled) store.block(account, now());
-            await gateway.update(account, enabled);
-            if (!enabled) store.confirmBlock(account.accountId);
-          }
+          if (!enabled) store.block(account, now());
+          if (account.enabled !== enabled) await gateway.update(account, enabled);
+          if (!enabled) store.confirmBlock(account.accountId);
           if (enabled) store.unblock(account.accountId);
+          guard.manualOverride(account.accountId);
           results.push({ reference, accountId: account.accountId, status: enabled ? 'restored' : 'blocked' });
         } catch (error) {
           results.push({ reference, accountId: account.accountId, status: 'failed', reason: errorCode(error) });
@@ -226,7 +235,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     } finally { changing = false; }
   }
 
-  async function dispatch(input, providerLimit) {
+  async function dispatch(input, providerLimit, page = false) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ProbeError('invalid_request');
     const { op, runId, after = 0, model, accountId, status } = input;
     const provider = input.provider ?? providerLimit;
@@ -234,13 +243,22 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
         (model !== undefined && (typeof model !== 'string' || model.length > 230 || !model.includes('/') || provider && !model.startsWith(provider + '/'))) ||
         (accountId !== undefined && (typeof accountId !== 'string' || !opaqueId.test(accountId)))) throw new ProbeError('invalid_selection');
     const scope = { provider, model, accountId };
+    if (op === 'guardIncidents') {
+      if (page || providerLimit) throw new ProbeError('forbidden');
+      return guard.accept(input.events);
+    }
+    if (op === 'guardConfig') {
+      if (!page || providerLimit) throw new ProbeError('forbidden');
+      return input.enabled === undefined ? { enabled: guard.enabled() } : guard.configure(input.enabled);
+    }
     if (op === 'preview') return preview(scope);
     if (op === 'state') {
       if (!providerLimit) await recoverBlocks();
       return { version: 1, manage: gateway.canManage && !providerLimit,
         active: providerLimit ? null : active?.id ?? null, history: store.history(provider),
         scheduled: !providerLimit && store.get(scheduleKey) !== null, shareSummary: !providerLimit && store.get(shareKey) === true,
-        blocked: store.blocks(provider), bank: bankVersion, running: providerLimit ? 0 : active?.running ?? 0 };
+        blocked: [...store.blocks(provider), ...(!providerLimit ? guard.blocks() : [])],
+        ...(page ? { guardEnabled:guard.enabled(), guardHistory:guard.history() } : {}), bank: bankVersion, running: providerLimit ? 0 : active?.running ?? 0 };
     }
     if (op === 'details' && typeof runId === 'string' && jobId.test(runId) && Number.isSafeInteger(after) && after >= 0 &&
         (status === undefined || outcomes.includes(status))) {
@@ -282,6 +300,6 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     throw new ProbeError('invalid_request');
   }
 
-  return { dispatch, tick, idle: () => active?.done, stop: () => active?.controller.abort(),
+  return { dispatch, tick, idle: () => active?.done ?? guard.idle(), stop: () => { active?.controller.abort(); guard.stop(); },
     summary: () => store.get(shareKey) === true ? store.publicSummary() : { available: false } };
 }

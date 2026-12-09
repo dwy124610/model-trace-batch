@@ -1,3 +1,4 @@
+import { guardJournal } from './luna-guard.js';
 import { Database } from 'bun:sqlite';
 import { chmodSync } from 'node:fs';
 
@@ -49,6 +50,7 @@ export function createStore(path) {
   const finishedScheduled = () => get("SELECT * FROM runs WHERE origin = 'scheduled' AND status != 'running' ORDER BY startedAt DESC LIMIT 1");
 
   return {
+    guard: guardJournal(db),
     close: () => db.close(),
     get(key) { const value = get('SELECT value FROM settings WHERE key = ?', key); return value ? JSON.parse(value.value) : null; },
     set(key, value) { run('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, JSON.stringify(value)); },
