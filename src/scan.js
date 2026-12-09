@@ -11,6 +11,7 @@ const jobId = /^[a-f0-9-]{36}$/i;
 const scheduleKey = 'officialGPT';
 const shareKey = 'shareSummary';
 const fixedSolKey = 'fixedSol';
+const concurrencyKey = 'accountConcurrency';
 const solModel = 'gpt-6.1-sol';
 
 export function currentSlot(now) {
@@ -23,20 +24,17 @@ export function currentSlot(now) {
 
 const errorCode = error => error instanceof ProbeError ? error.code : 'internal_error';
 
-async function boundedScan(targets, signal, inspect) {
+async function boundedScan(targets, signal, limit, inspect) {
   const inFlight = new Set();
-  const providers = new Map();
   const accounts = new Set();
   while (targets.length || inFlight.size) {
-    while (!signal.aborted && inFlight.size < 6) {
-      const next = targets.findIndex(target => !accounts.has(target.accountId) && (providers.get(target.provider) ?? 0) < 3);
+    while (!signal.aborted && inFlight.size < limit) {
+      const next = targets.findIndex(target => !accounts.has(target.accountId));
       if (next < 0) break;
       const [target] = targets.splice(next, 1);
       accounts.add(target.accountId);
-      providers.set(target.provider, (providers.get(target.provider) ?? 0) + 1);
       const work = inspect(target).finally(() => {
         accounts.delete(target.accountId);
-        providers.set(target.provider, providers.get(target.provider) - 1);
         inFlight.delete(work);
       });
       inFlight.add(work);
@@ -82,15 +80,17 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     const available = await targets(scope);
     const providers = [...new Set(available.map(item => item.provider))].sort();
     const models = [...new Set(available.map(item => item.model).filter(Boolean))].sort();
-    const supported = available.filter(item => item.expected).length;
+    const supported = available.filter(item => item.expected);
     return { providers, models, accounts: new Set(available.map(item => item.accountId)).size,
-      total: available.length, supported };
+      total: available.length, supported: supported.length,
+      concurrency: Math.min(new Set(supported.map(item => item.accountId)).size, store.get(concurrencyKey) ?? Infinity) };
   }
 
   async function challenge(target, question, signal) {
     // A pinned subscription can hit its own quota while the other accounts still work.
     const cooldownKey = target.kind === 'account' ? `account:${target.accountId}` : `provider:${target.provider}`;
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal.aborted) throw new ProbeError('cancelled');
       const wait = (cooldown.get(cooldownKey) ?? 0) - now();
       if (wait > 60_000) throw new ProbeError('rate_limited');
       if (wait > 0) await sleep(wait, signal);
@@ -130,8 +130,9 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     const id = randomUUID();
     const controller = new AbortController();
     const { signal } = controller;
+    const requestedConcurrency = store.get(concurrencyKey) ?? Infinity;
     store.create({ id, origin: slot ? 'scheduled' : 'manual', slot, bank: bankVersion, startedAt: now() });
-    active = { id, controller };
+    const batch = active = { id, controller, running: 0 };
     async function work() {
       try {
         const selected = await targets({ ...scope, scheduled: Boolean(slot) });
@@ -143,14 +144,18 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
           modelIndex.set(target.accountId, pass + 1);
           return [{ ...target, row: ids[index], pass }];
         }).sort((first, second) => first.pass - second.pass);
-        await boundedScan(queued, signal, async target => store.record(target.row, await inspect(target, signal)));
+        await boundedScan(queued, signal, Math.min(modelIndex.size, requestedConcurrency), async target => {
+          batch.running++;
+          try { store.record(target.row, await inspect(target, signal)); }
+          finally { batch.running--; }
+        });
         store.finish(id, signal.aborted ? 'cancelled' : 'completed', signal.aborted ? 'cancelled' : selected.length ? null : 'no_targets', now());
       } catch (error) {
         store.finish(id, 'failed', errorCode(error), now());
       } finally { active = undefined; }
     }
-    active.done = work();
-    void active.done.catch(() => console.error('Model fingerprints could not save a batch.'));
+    batch.done = work();
+    void batch.done.catch(() => console.error('Model fingerprints could not save a batch.'));
     return { runId: id, reused: false };
   }
 
@@ -235,7 +240,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       return { version: 1, manage: gateway.canManage && !providerLimit,
         active: providerLimit ? null : active?.id ?? null, history: store.history(provider),
         scheduled: !providerLimit && store.get(scheduleKey) !== null, shareSummary: !providerLimit && store.get(shareKey) === true,
-        blocked: store.blocks(provider) };
+        blocked: store.blocks(provider), bank: bankVersion, running: providerLimit ? 0 : active?.running ?? 0 };
     }
     if (op === 'details' && typeof runId === 'string' && jobId.test(runId) && Number.isSafeInteger(after) && after >= 0 &&
         (status === undefined || outcomes.includes(status))) {
@@ -245,6 +250,15 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     }
     if (op === 'start') return start(scope);
     if (providerLimit) throw new ProbeError('forbidden');
+    if (op === 'concurrency') {
+      if (input.limit !== undefined) {
+        if (input.limit !== null && (!Number.isSafeInteger(input.limit) || input.limit < 1)) {
+          throw new ProbeError('invalid_concurrency');
+        }
+        store.set(concurrencyKey, input.limit);
+      }
+      return { limit: store.get(concurrencyKey) };
+    }
     if (op === 'modelScope') {
       if (input.fixedSol !== undefined) {
         if (typeof input.fixedSol !== 'boolean') throw new ProbeError('invalid_request');

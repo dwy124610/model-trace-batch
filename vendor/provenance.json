@@ -1,10 +1,28 @@
 {
-  "repository": "https://github.com/xqy2006/ModelTrace",
-  "commit": "09a0ae5009d943aa6cb5dd3c914b83b7e70826ac",
+  "repository": "https://github.com/Ikaleio/dubias",
+  "commit": "c111a9137e411293d4e1e34f75f2a73fb5c61896",
+  "sdk": "lmfpd-sdk@0.2.2",
   "license": "MIT",
-  "normalization": "UTF-8 with LF line endings",
   "files": [
-    { "upstream": "static/fingerprint-core.js", "local": "fingerprint-core.js", "sha256": "41d2db86d6a9cf6b1e8a4b6e57bf334279babcd2cecfd9c4800fe3e7a8bf72f8" },
-    { "upstream": "data/unified_bank.json", "local": "unified_bank.json", "sha256": "77e3a4b469ffdd8de4a546cc790cf71b72caf6e3de777ccb82e2ce9d39b697f7" }
+    {
+      "upstream": "npm:lmfpd-sdk@0.2.2/LICENSE",
+      "local": "dubias/LICENSE",
+      "sha256": "238afb57e498990742f84b9ce6167b4e256ac06104a9938ce953bc41c14bea51"
+    },
+    {
+      "upstream": "npm:lmfpd-sdk@0.2.2/index.js",
+      "local": "dubias/index.js",
+      "sha256": "8295a66031f296b729f40fba59af2d7ccaaa55e3e29e77229a725edba936a474"
+    },
+    {
+      "upstream": "data/shared_detector.bin",
+      "local": "dubias/shared_detector.bin",
+      "sha256": "0dff1986e7b528e88d5674f4d05c8861cff05c0dabc1a6948966077f6e01a524"
+    },
+    {
+      "upstream": "data/unified_bank.json (model metadata only)",
+      "local": "dubias/unified_bank.json",
+      "sha256": "01250042df817cbeb5d39ec858842b1867c664c79adde4a0ce5ce6abbfdd68ba"
+    }
   ]
 }

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { currentSlot, createScanner } from '../src/scan.js';
 import { createStore } from '../src/store.js';
 import { matchesRoute, ProbeError } from '../src/gateway.js';
-import { challenges, outcome, sample, score } from '../src/probes.js';
+import { challenges, expectedModel, officialGPT, outcome, sample, score } from '../src/probes.js';
 import provenance from '../vendor/provenance.json' with { type: 'json' };
 
 const accepted = model => ({ accepted: model, candidate: model, score: 0.94, reason: null });
@@ -23,11 +23,17 @@ test('bundled reference matches its origin and valid three-challenge scoring', (
   expect(new Set(generated.map(q => q.expected_count)).size).toBe(3);
   expect(sample('explanation, 2, 3', 330)).toBeNull();
   expect(sample('356, 1', 330)).toBeNull();
-  expect(score(generated.map(q => sample(output(q), q.expected_count)))).toHaveProperty('score');
+  expect(score(generated.map(q => sample(output(q), q.expected_count))).score).toEqual(expect.any(Number));
+  expect(score(generated.map(q => ({ text: '2, 3', expected_count: q.expected_count }))))
+    .toEqual({ accepted: null, candidate: null, score: 0, reason: 'invalid_sample' });
   expect(outcome('gpt-6-luna', accepted('gpt-6-sol'))).toBeNull();
   expect(outcome('gpt-6-luna', accepted('gpt-6-sol'), accepted('gpt-6-sol')).status).toBe('mismatch');
   expect(outcome('gpt-6-luna', accepted('gpt-6-sol'), accepted('gpt-6-luna')).status).toBe('review');
-  expect(outcome('gpt-6.1-sol', accepted('gpt-6-astra'), accepted('gpt-6-astra')).status).toBe('review');
+  expect(expectedModel('codex/gpt-6.1-sol')).toBe('gpt-6.1-sol');
+  expect(officialGPT('codex/gpt-6.1-sol')).toBe(true);
+  expect(outcome('gpt-6.1-sol', accepted('gpt-6-astra/6.1-sol')).status).toBe('match');
+  const lowConfidence = { candidate: 'gpt-5.6-luna', accepted: null, score: 0.94, reason: 'insufficient_margin_over_rival' };
+  expect(outcome('gpt-6.1-sol', lowConfidence).status).toBe('review');
 });
 
 test('route proof requires the requested model, completed single try and pinned account', () => {
@@ -43,6 +49,35 @@ test('route proof requires the requested model, completed single try and pinned 
 });
 
 describe('batch service', () => {
+  test('full concurrency starts all 31 accounts even when every account has a second model queued', async () => {
+    const store = createStore(':memory:');
+    const accounts = Array.from({ length: 31 }, (_, i) => managed('codex', i.toString(36), ['codex/gpt-6-luna', 'codex/gpt-6-sol'], 'account'));
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const probes = [];
+    const scanner = createScanner({ store, scorer: () => accepted('gpt-6-luna'), gateway: {
+      accounts: async () => accounts,
+      async probe(target, question) { probes.push(target.accountId); await gate; return output(question); },
+    } });
+    try {
+      expect(await scanner.dispatch({ op: 'concurrency' })).toEqual({ limit: null });
+      await expect(scanner.dispatch({ op: 'concurrency', limit: 0 })).rejects.toMatchObject({ code: 'invalid_concurrency' });
+      await expect(scanner.dispatch({ op: 'concurrency', limit: 2 }, 'codex')).rejects.toMatchObject({ code: 'forbidden' });
+      await scanner.dispatch({ op: 'concurrency', limit: 100 });
+      expect((await scanner.dispatch({ op: 'preview' })).concurrency).toBe(31);
+      await scanner.dispatch({ op: 'concurrency', limit: null });
+      const { runId } = await scanner.dispatch({ op: 'start' });
+      expect((await scanner.dispatch({ op: 'state' })).running).toBe(31);
+      expect(probes).toHaveLength(31);
+      expect(new Set(probes).size).toBe(31);
+      await scanner.dispatch({ op: 'cancel', runId });
+      release();
+      await scanner.idle();
+      expect(probes).toHaveLength(31);
+      expect((await scanner.dispatch({ op: 'details', runId })).run.counts.cancelled).toBe(62);
+    } finally { release(); await scanner.idle(); store.close(); }
+  });
+
   test('the saved GPT-6.1-Sol scope constrains manual and scheduled batches', async () => {
     const store = createStore(':memory:');
     let now = Date.parse('2026-12-09T07:00:00+08:00');
@@ -133,6 +168,7 @@ describe('batch service', () => {
       },
     };
     const scanner = createScanner({ gateway, store, now: () => now, scorer: () => accepted('gpt-6-sol') });
+    expect(await scanner.dispatch({ op: 'concurrency', limit: 2 })).toEqual({ limit: 2 });
     await scanner.dispatch({ op: 'schedule', enabled: true });
     scanner.tick();
     expect(scanner.idle()).toBeUndefined();
@@ -145,7 +181,7 @@ describe('batch service', () => {
     expect(scheduled.slot).toEqual(currentSlot(now));
     expect(scheduled.counts.mismatch).toBe(4);
     expect(total).toBe(24);
-    expect(highWater).toBe(3);
+    expect(highWater).toBe(2);
     expect(scanner.summary()).toEqual({ available: false });
     await scanner.dispatch({ op: 'share', enabled: true });
     expect(scanner.summary()).toEqual({ available: true, at: now, total: 4, anomalies: 4 });

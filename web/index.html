@@ -17,6 +17,13 @@
         <button id="cancel" hidden>停止当前检测</button>
       </div>
       <p id="estimate" class="muted">正在读取可检测范围…</p>
+      <div class="filters">
+        <label>并发账号上限
+          <input id="concurrency" type="number" inputmode="numeric" min="1" step="1" placeholder="全部账号" aria-describedby="concurrencyHelp" disabled>
+        </label>
+        <button id="saveConcurrency" type="button" disabled>保存并发</button>
+      </div>
+      <p id="concurrencyHelp" class="muted">留空时并行检测本次所有可检测账号。此设置也用于定时巡检。</p>
     </section>
     <section aria-labelledby="scheduleTitle">
       <h2 id="scheduleTitle">官方 ChatGPT 巡检</h2>

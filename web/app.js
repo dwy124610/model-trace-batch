@@ -5,9 +5,10 @@ const labels = { pending: '检测中', match: '与参考一致', mismatch: '建�
 const reasons = { rate_limited: '供应商限流', forbidden: '权限不足', timeout: '请求超时', route_unverified: '未确认命中目标',
   admin_required: '本机尚未配置管理网关键', invalid_sample: '有效数字样本不足', repeat_unconfirmed: '复测未确认差异',
   outside_library_or_incompatible: '库外或条件不兼容', insufficient_margin_over_rival: '近似候选难区分',
-  below_absolute_probability_floor: '相似度不足', gateway_unavailable: '网关暂不可用', no_targets: '暂无可检测账号' };
+  below_absolute_probability_floor: '相似度不足', gateway_unavailable: '网关暂不可用', no_targets: '暂无可检测账号',
+  unattributed: '指纹置信度不可用', invalid_concurrency: '并发账号上限必须是正整数，留空使用全部账号。' };
 const format = value => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' }).format(value);
-let state, selectedRun = '', cursor = 0, shown = [], busy = false, revision = 0, loadedRun = null, fixedSol = false;
+let state, selectedRun = '', cursor = 0, shown = [], busy = false, revision = 0, loadedRun = null, loadedBank, fixedSol = false;
 const selected = new Set();
 const notice = text => { el('notice').textContent = text; };
 const scope = () => ({ provider: el('provider').value || undefined, model: el('model').value || undefined });
@@ -37,14 +38,17 @@ async function preview(refreshModels = true) {
   if (refreshModels) options(el('model'), fixedSol ? [] : data.models, fixedSol ? 'GPT-6.1-Sol' : '全部模型');
   el('model').disabled = fixedSol;
   if (refreshModels && el('model').value) return preview(false);
-  el('estimate').textContent = `${data.accounts} 个账号 · ${data.supported}/${data.total} 个组合有参考指纹 · 首测 ${data.supported * 3} 条请求，异常可能追加复测`;
+  el('estimate').textContent = `${data.accounts} 个账号 · 并发 ${data.concurrency} 个 · ${data.supported}/${data.total} 个组合有参考指纹 · 首测 ${data.supported * 3} 条请求，异常可能追加复测`;
   el('start').disabled = !data.supported || Boolean(state?.active);
 }
+
+const canBlock = row => row.status === 'mismatch' && !row.blocked && loadedBank === state?.bank &&
+  loadedRun === selectedRun && loadedRun !== state?.active;
 
 function updateActions() {
   el('block').disabled = !state?.manage || selected.size === 0 || busy;
   el('block').textContent = selected.size ? `屏蔽选中账号（${new Set(shown.filter(row => selected.has(row.id)).map(row => row.accountId)).size}）` : '屏蔽选中账号';
-  const eligible = shown.filter(row => row.status === 'mismatch' && !row.blocked);
+  const eligible = shown.filter(canBlock);
   el('all').checked = Boolean(eligible.length && eligible.every(row => selected.has(row.id)));
   el('all').disabled = !eligible.length || !state?.manage;
 }
@@ -66,7 +70,7 @@ function draw() {
   for (const entry of shown) {
     const row = body.insertRow();
     const select = row.insertCell();
-    if (entry.status === 'mismatch' && !entry.blocked && state?.manage) {
+    if (canBlock(entry) && state?.manage) {
       const check = document.createElement('input');
       check.type = 'checkbox'; check.checked = selected.has(entry.id);
       check.setAttribute('aria-label', `选择 ${entry.provider} ${entry.label} ${entry.model}`);
@@ -76,7 +80,7 @@ function draw() {
     cell(row, entry.provider, entry.label);
     cell(row, entry.model || '—', entry.expected ?? undefined);
     const evidence = entry.evidence?.at(-1);
-    cell(row, evidence?.candidate ?? '—', evidence ? `评分 ${(evidence.score * 100).toFixed(1)}%` : undefined);
+    cell(row, evidence?.candidate ?? '—', evidence?.candidate ? `评分 ${(evidence.score * 100).toFixed(1)}%` : undefined);
     cell(row, entry.blocked ? '已屏蔽' : labels[entry.status], reasons[entry.reason]);
     const actions = row.insertCell();
     if (entry.expected && (!fixedSol || entry.expected === 'gpt-6.1-sol') && entry.status !== 'pending' && !state?.active) {
@@ -97,8 +101,10 @@ async function details(append = false) {
   shown = append ? [...shown, ...rows] : rows;
   cursor = rows.at(-1)?.id ?? 0;
   loadedRun = id;
+  loadedBank = run.bank;
   el('more').hidden = rows.length !== 60;
-  el('progress').textContent = `${labels[run.status]} · 已处理 ${run.total - run.counts.pending}/${run.total} · 建议屏蔽 ${run.counts.mismatch} · 待复核 ${run.counts.review} · 失败 ${run.counts.failed} · 未收录 ${run.counts.unsupported}${run.reason ? ' · ' + (reasons[run.reason] ?? '') : ''}`;
+  const running = run.status === 'running' && state?.active === id ? ` · 同时检测 ${state.running} 个账号` : '';
+  el('progress').textContent = `${labels[run.status]} · 已处理 ${run.total - run.counts.pending}/${run.total}${running} · 建议屏蔽 ${run.counts.mismatch} · 待复核 ${run.counts.review} · 失败 ${run.counts.failed} · 未收录 ${run.counts.unsupported}${run.reason ? ' · ' + (reasons[run.reason] ?? '') : ''}`;
   draw();
 }
 
@@ -145,6 +151,21 @@ el('start').onclick = () => safe(() => start(scope()));
 el('cancel').onclick = () => safe(async () => { await send('cancel', { runId: state.active }); await refresh(); });
 el('provider').onchange = () => { el('model').value = ''; safe(preview); };
 el('model').onchange = () => safe(() => preview(false));
+el('concurrency').onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing) el('saveConcurrency').click();
+};
+el('saveConcurrency').onclick = () => safe(async () => {
+  const field = el('concurrency');
+  if (busy || !field.reportValidity()) return;
+  const button = el('saveConcurrency');
+  field.disabled = button.disabled = true;
+  try {
+    const { limit } = await send('concurrency', { limit: field.value === '' ? null : field.valueAsNumber });
+    field.value = limit ?? '';
+    notice('已保存并发设置。');
+    await preview(false);
+  } finally { field.disabled = button.disabled = false; }
+});
 el('history').onchange = () => { selectedRun = el('history').value; selected.clear(); safe(() => details()); };
 el('status').onchange = () => { selected.clear(); safe(() => details()); };
 el('more').onclick = () => safe(() => details(true));
@@ -167,7 +188,7 @@ el('fixedSol').onchange = () => safe(async () => {
 });
 el('share').onchange = () => safe(async () => { await send('share', { enabled: el('share').checked }); await refresh(); });
 el('all').onchange = () => {
-  for (const row of shown) if (row.status === 'mismatch' && !row.blocked) {
+  for (const row of shown) if (canBlock(row)) {
     if (el('all').checked) selected.add(row.id); else selected.delete(row.id);
   }
   draw();
@@ -183,7 +204,10 @@ el('block').onclick = () => safe(async () => {
   } finally { busy = false; updateActions(); }
 });
 safe(async () => {
-  ({ fixedSol } = await send('modelScope'));
+  const [scope, { limit }] = await Promise.all([send('modelScope'), send('concurrency')]);
+  fixedSol = scope.fixedSol;
+  el('concurrency').value = limit ?? '';
+  el('concurrency').disabled = el('saveConcurrency').disabled = false;
   el('fixedSol').checked = fixedSol;
   el('fixedSol').disabled = false;
   await refresh();

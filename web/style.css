@@ -4,7 +4,8 @@ h1{font-size:26px;margin:0}h2{font-size:16px;margin:0 0 14px}p{margin:8px 0}
 section{border:1px solid color-mix(in srgb,CanvasText 17%,Canvas);padding:16px;border-radius:10px;margin:16px 0}
 .filters{display:flex;align-items:end;flex-wrap:wrap;gap:12px}
 label{display:grid;gap:4px}label.check{display:flex;gap:8px;align-items:center;min-height:44px}
-select,button{font:inherit;padding:8px 10px;min-height:40px;max-width:100%;border:1px solid GrayText;border-radius:6px;background:Canvas;color:CanvasText}
+select,button,input[type=number]{box-sizing:border-box;font:inherit;padding:8px 10px;min-height:40px;max-width:100%;border:1px solid GrayText;border-radius:6px;background:Canvas;color:CanvasText}
+input[type=number]{width:10em}
 button:not(:disabled){cursor:pointer}.primary{background:#1463b4;color:white;border-color:#1463b4}.danger{color:#b52b35}
 button:disabled{opacity:.58}.muted{color:GrayText}#tableRegion{overflow:auto;margin-bottom:10px}
 table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:9px 7px;border-bottom:1px solid color-mix(in srgb,CanvasText 17%,Canvas);vertical-align:top}
