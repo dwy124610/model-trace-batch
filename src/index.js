@@ -58,9 +58,10 @@ export function serveModelTrace({ port, scanner, fullToken = token(), summaryTok
       if (pathname === '/v1/summary' || pathname === '/v1/mobile' || pathname === '/v1/page') {
         if (request.method !== 'POST') return json({ error: 'method' }, 405);
         if (pathname === '/v1/page') {
-          if ((from !== null && from !== 'null' && from !== origin) || !matches(request.headers.get('x-modeltrace-page'), pageToken)) {
+          if (from !== null && from !== 'null' && from !== origin) {
             return json({ error: 'forbidden' }, 403);
           }
+          if (!matches(request.headers.get('x-modeltrace-page'), pageToken)) return json({ error: 'page_expired' }, 403);
         } else if (from || request.headers.has('sec-fetch-site') || !matches(request.headers.get('x-modeltrace-service'),
           pathname === '/v1/summary' ? summaryToken : fullToken)) {
           return json({ error: 'forbidden' }, 403);
@@ -70,10 +71,10 @@ export function serveModelTrace({ port, scanner, fullToken = token(), summaryTok
         try {
           const body = await request.json();
           return json(await scanner.dispatch(pathname === '/v1/mobile' ? body?.input : body,
-            pathname === '/v1/mobile' ? body?.providerLimit : undefined));
+            pathname === '/v1/mobile' ? body?.providerLimit : undefined, pathname === '/v1/page'));
         } catch (error) {
           if (error instanceof ProbeError) {
-            const status = ['admin_required', 'forbidden'].includes(error.code) ? 403 : error.code === 'write_busy' ? 409
+            const status = ['admin_required', 'forbidden'].includes(error.code) ? 403 : ['run_busy', 'write_busy'].includes(error.code) ? 409
               : error.code.startsWith('invalid_') ? 400 : 503;
             return json({ error: error.code }, status);
           }

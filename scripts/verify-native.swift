@@ -84,8 +84,9 @@ func button(_ labels: [String], timeout: Double = 8) -> AXUIElement? {
 }
 
 func openModelTrace() -> Bool {
-    guard press(button(["插件", "外掛程式", "Plugins"])),
-          press(button(["模型指纹批检", "模型指紋批檢", "Batch model fingerprints"])) else { return false }
+    let names = ["gpt 降智指纹批检", "gpt 降智指紋批檢", "GPT downgrade fingerprint checks", "模型指纹批检", "模型指紋批檢", "Batch model fingerprints"]
+    if control("AXButton", names) == nil && !press(button(["插件", "外掛程式", "Plugins"])) { return false }
+    guard press(button(names)) else { return false }
     let end = Date().addingTimeInterval(18)
     var retried = false
     repeat {
@@ -100,4 +101,4 @@ func openModelTrace() -> Bool {
 guard openModelTrace() && openModelTrace() else {
     print("原生 Magpie 侧栏未能两次打开批量检测页。"); exit(1)
 }
-print("原生 Magpie「插件 → 模型指纹批检」两次打开通过。")
+print("原生 Magpie「插件 → gpt 降智指纹批检」两次打开通过。")

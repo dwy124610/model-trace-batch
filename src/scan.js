@@ -2,34 +2,43 @@ import { randomUUID } from 'node:crypto';
 import { bankVersion, challenges, expectedModel, officialGPT, outcome, sample, score } from './probes.js';
 import { ProbeError } from './gateway.js';
 import { outcomes } from './store.js';
+import { currentSlot, defaultCron, parseCron } from './cron.js';
 
-const clock = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric',
-  month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+export { currentSlot } from './cron.js';
+
 const providerId = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const opaqueId = /^[a-z0-9_-]{43}$/i;
 const jobId = /^[a-f0-9-]{36}$/i;
 const scheduleKey = 'officialGPT';
-const shareKey = 'shareSummary';
+const scheduleConfigKey = 'officialGPTConfig';
 const fixedSolKey = 'fixedSol';
 const solModel = 'gpt-6.1-sol';
-
-export function currentSlot(now) {
-  const parts = time => Object.fromEntries(clock.formatToParts(time).map(({ type, value }) => [type, value]));
-  let date = parts(now);
-  const hour = ['18', '12', '08'].find(candidate => Number(date.hour) >= Number(candidate)) ?? '18';
-  if (Number(date.hour) < 8) date = parts(now - 86_400_000);
-  return `${date.year}-${date.month}-${date.day}T${hour}:00:00+08:00`;
-}
+const modelId = /^[a-z0-9][a-z0-9._:-]*(?:\/[a-z0-9][a-z0-9._:-]*)*$/i;
+const modelName = ref => expectedModel(ref) ?? ref.split('/').slice(1).join('/').toLowerCase();
+const officialAccount = account => account.kind === 'account' && account.provider === 'codex';
+const modelSelection = value => Array.isArray(value) && value.length <= 500 &&
+  value.every(model => typeof model === 'string' && model.length <= 230 && modelId.test(model));
+const accountSelection = value => value === null || Array.isArray(value) && value.length <= 500 &&
+  value.every(id => typeof id === 'string' && opaqueId.test(id));
+const rowSelection = ids => Array.isArray(ids) && ids.length > 0 && ids.length <= 500 &&
+  ids.every(id => Number.isSafeInteger(id) && id > 0);
 
 const errorCode = error => error instanceof ProbeError ? error.code : 'internal_error';
 
-async function boundedScan(targets, signal, inspect) {
+async function boundedScan(targets, signal, providerLimit, inspect) {
   const inFlight = new Set();
   const providers = new Map();
   const accounts = new Set();
   while (targets.length || inFlight.size) {
-    while (!signal.aborted && inFlight.size < 6) {
-      const next = targets.findIndex(target => !accounts.has(target.accountId) && (providers.get(target.provider) ?? 0) < 3);
+    while (!signal.aborted && inFlight.size < 12) {
+      let next = -1, fewest = Infinity;
+      for (const [index, target] of targets.entries()) {
+        const running = providers.get(target.provider) ?? 0;
+        if (running >= fewest || running >= providerLimit(target.provider) || accounts.has(target.accountId)) continue;
+        next = index;
+        fewest = running;
+        if (!running) break;
+      }
       if (next < 0) break;
       const [target] = targets.splice(next, 1);
       accounts.add(target.accountId);
@@ -61,43 +70,83 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
   let active;
   let changing = false;
   const cooldown = new Map();
+  const displayLabels = new Map();
   store.repair(now());
 
-  async function targets({ provider, model, accountId, scheduled }) {
-    const fixedSol = store.get(fixedSolKey) === true;
-    const accounts = await gateway.accounts(scheduled ? 'codex' : provider);
-    const selected = accounts.filter(a => (!scheduled || a.kind === 'account' && a.provider === 'codex') &&
-      (accountId ? a.accountId === accountId : a.enabled));
+  function inspection() {
+    const enabledAt = store.get(scheduleKey);
+    const saved = store.get(scheduleConfigKey);
+    return { ...(saved ?? { cron: typeof enabledAt === 'number' ? defaultCron : '',
+      enabledAt, models: store.get(fixedSolKey) === true ? [solModel] : [] }), accountIds: saved?.accountIds ?? null };
+  }
+
+  function saveInspection(cron, models, accountIds = inspection().accountIds) {
+    const saved = inspection();
+    const normalized = [...new Set(models.map(model => model.toLowerCase()))];
+    store.set(scheduleConfigKey, { cron, models: normalized, accountIds: accountIds === null ? null : [...new Set(accountIds)],
+      enabledAt: cron ? (saved.cron === cron ? saved.enabledAt : now()) : null });
+  }
+
+  async function catalog(provider, signal) {
+    const accounts = await gateway.accounts(provider, true, signal);
+    if (!provider) displayLabels.clear();
+    else for (const [id, entry] of displayLabels) if (entry.provider === provider) displayLabels.delete(id);
+    for (const { accountId, displayLabel, provider: id } of accounts) {
+      if (displayLabel) displayLabels.set(accountId, { provider: id, label: displayLabel });
+    }
+    return accounts;
+  }
+
+  function labelsForPage(rows) {
+    return rows.map(row => ({ ...row, label: displayLabels.get(row.accountId)?.label ?? row.label }));
+  }
+
+  function targets(accounts, { provider, model, accountId, models, accountIds = null }) {
+    const chosen = new Set(models);
+    const selected = accounts.filter(a => officialAccount(a) && (!provider || a.provider === provider) &&
+      (accountId ? a.accountId === accountId : a.enabled && (accountIds === null || accountIds.includes(a.accountId))));
     return selected.flatMap(account => {
-      const models = account.models.filter(ref => (!model || ref === model) &&
-        (!scheduled || /\/gpt-/i.test(ref)) && (!fixedSol || expectedModel(ref) === solModel));
-      if (!models.length && !model && !fixedSol) return [{ ...account, model: '', expected: null }];
-      return models.map(ref => ({
-        ...account, model: ref, expected: scheduled && !officialGPT(ref) ? null : expectedModel(ref),
+      const refs = account.models.filter(ref => (!model || ref === model) &&
+        /\/gpt-/i.test(ref) && (!chosen.size || chosen.has(modelName(ref))));
+      if (!refs.length && !model && !chosen.size) return [{ ...account, model: '', expected: null }];
+      return refs.map(ref => ({
+        ...account, model: ref, expected: officialGPT(ref) ? expectedModel(ref) : null,
       }));
     });
   }
 
-  async function preview(scope) {
-    const available = await targets(scope);
+  async function preview(scope, page) {
+    const accounts = await catalog('codex');
+    const available = targets(accounts, scope);
     const providers = [...new Set(available.map(item => item.provider))].sort();
     const models = [...new Set(available.map(item => item.model).filter(Boolean))].sort();
     const supported = available.filter(item => item.expected).length;
-    return { providers, models, accounts: new Set(available.map(item => item.accountId)).size,
+    const result = { providers, models, accounts: new Set(available.map(item => item.accountId)).size,
       total: available.length, supported };
+    if (!page) return result;
+    const relevant = accounts.filter(account => account.enabled && officialAccount(account));
+    return { ...result,
+      accountOptions: relevant.map(account => ({ id: account.accountId, label: account.displayLabel ?? account.label })),
+      modelOptions: [...new Set(relevant.flatMap(account => account.models.filter(officialGPT).map(modelName)))].sort() };
   }
 
   async function challenge(target, question, signal) {
     // A pinned subscription can hit its own quota while the other accounts still work.
     const cooldownKey = target.kind === 'account' ? `account:${target.accountId}` : `provider:${target.provider}`;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const wait = (cooldown.get(cooldownKey) ?? 0) - now();
+      if (signal.aborted) throw new ProbeError('cancelled');
+      const wait = (cooldown.get(cooldownKey)?.until ?? 0) - now();
       if (wait > 60_000) throw new ProbeError('rate_limited');
       if (wait > 0) await sleep(wait, signal);
       try { return await gateway.probe(target, question, signal); }
       catch (error) {
         if (errorCode(error) !== 'rate_limited') throw error;
-        cooldown.set(cooldownKey, Math.max(cooldown.get(cooldownKey) ?? 0, now() + (error.retryAfter ?? 2_000)));
+        const time = now();
+        const previous = cooldown.get(cooldownKey);
+        cooldown.set(cooldownKey, {
+          until: Math.max(previous?.until ?? 0, time + (error.retryAfter ?? 2_000)),
+          strikes: attempt || previous?.until > time ? (previous?.strikes ?? 0) + 1 : 1,
+        });
         if (attempt === 1) throw error;
       }
     }
@@ -125,16 +174,16 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     }
   }
 
-  function start(scope, slot = null) {
+  function start(loadTargets, slot = null) {
     if (active) return { runId: active.id, reused: true };
     const id = randomUUID();
     const controller = new AbortController();
     const { signal } = controller;
     store.create({ id, origin: slot ? 'scheduled' : 'manual', slot, bank: bankVersion, startedAt: now() });
-    active = { id, controller };
+    const batch = active = { id, controller, running: new Map() };
     async function work() {
       try {
-        const selected = await targets({ ...scope, scheduled: Boolean(slot) });
+        const selected = await loadTargets(signal);
         const ids = store.addRows(id, selected);
         const modelIndex = new Map();
         const queued = selected.flatMap((target, index) => {
@@ -143,22 +192,60 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
           modelIndex.set(target.accountId, pass + 1);
           return [{ ...target, row: ids[index], pass }];
         }).sort((first, second) => first.pass - second.pass);
-        await boundedScan(queued, signal, async target => store.record(target.row, await inspect(target, signal)));
+        await boundedScan(queued, signal, provider => {
+          const rate = cooldown.get(`provider:${provider}`);
+          return rate?.strikes >= 2 && rate.until > now() ? 3 : 6;
+        }, async target => {
+          batch.running.set(target.row, target.provider);
+          try { store.record(target.row, await inspect(target, signal)); }
+          finally { batch.running.delete(target.row); }
+        });
         store.finish(id, signal.aborted ? 'cancelled' : 'completed', signal.aborted ? 'cancelled' : selected.length ? null : 'no_targets', now());
       } catch (error) {
-        store.finish(id, 'failed', errorCode(error), now());
+        store.finish(id, signal.aborted ? 'cancelled' : 'failed', signal.aborted ? 'cancelled' : errorCode(error), now());
       } finally { active = undefined; }
     }
-    active.done = work();
-    void active.done.catch(() => console.error('Model fingerprints could not save a batch.'));
+    batch.done = work();
+    void batch.done.catch(() => console.error('Model fingerprints could not save a batch.'));
     return { runId: id, reused: false };
   }
 
   function tick() {
-    const enabledAt = store.get(scheduleKey);
-    if (typeof enabledAt !== 'number' || active) return;
-    const slot = currentSlot(now());
-    if (Date.parse(slot) >= enabledAt && !store.hasSlot(slot)) start({}, slot);
+    const { cron, enabledAt, models, accountIds } = inspection();
+    if (active || !cron || typeof enabledAt !== 'number') return;
+    const last = store.lastSlot();
+    const since = last ? Math.max(enabledAt, Date.parse(last) + 60_000) : enabledAt;
+    const slot = currentSlot(now(), cron, since);
+    if (slot) start(async signal => targets(await catalog('codex', signal), { models, accountIds }), slot);
+  }
+
+  function progress() {
+    if (!active) return null;
+    const running = new Map();
+    for (const provider of active.running.values()) running.set(provider, (running.get(provider) ?? 0) + 1);
+    const providers = store.progress(active.id).map(lane => ({ ...lane, running: running.get(lane.provider) ?? 0 }));
+    const total = providers.reduce((sum, lane) => sum + lane.total, 0);
+    const completed = providers.reduce((sum, lane) => sum + lane.completed, 0);
+    return { total, completed, running: active.running.size, pending: total - completed - active.running.size, providers };
+  }
+
+  async function rerun(runId, rowIds) {
+    if (active || changing) throw new ProbeError('run_busy');
+    const references = [...new Set(rowIds)];
+    const accounts = new Map((await catalog('codex')).map(account => [account.accountId, account]));
+    if (active || changing) throw new ProbeError('run_busy');
+    const selected = [], stale = [];
+    for (const rowId of references) {
+      const row = store.actionable(runId, rowId, undefined, 'review');
+      const account = accounts.get(row?.accountId);
+      if (!row || row.bank !== bankVersion || !officialGPT(row.model) || !account?.enabled || !officialAccount(account) || !account.models.includes(row.model) ||
+          expectedModel(row.model) !== row.expected) {
+        stale.push(rowId);
+        continue;
+      }
+      selected.push({ ...account, model: row.model, expected: row.expected });
+    }
+    return { ...(selected.length ? start(() => selected) : { runId: null }), stale };
   }
 
   async function recoverBlocks() {
@@ -191,7 +278,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       for (const [index, target] of candidates.entries()) {
         const account = accounts.get(target?.accountId);
         const reference = enabled ? input.accountIds[index] : input.rowIds[index];
-        if (!target || !account || (!enabled && (target.bank !== bankVersion ||
+        if (!target || !account || (!enabled && (!officialAccount(account) || !officialGPT(target.model) || target.bank !== bankVersion ||
             !store.actionable(input.runId, reference, scope.provider) || !account.models.includes(target.model)))) {
           results.push({ reference, status: 'stale' });
           continue;
@@ -221,53 +308,90 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     } finally { changing = false; }
   }
 
-  async function dispatch(input, providerLimit) {
+  async function dispatch(input, providerLimit, page = false) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ProbeError('invalid_request');
     const { op, runId, after = 0, model, accountId, status } = input;
     const provider = input.provider ?? providerLimit;
     if ((provider !== undefined && (typeof provider !== 'string' || !providerId.test(provider) || providerLimit && providerLimit !== provider)) ||
         (model !== undefined && (typeof model !== 'string' || model.length > 230 || !model.includes('/') || provider && !model.startsWith(provider + '/'))) ||
         (accountId !== undefined && (typeof accountId !== 'string' || !opaqueId.test(accountId)))) throw new ProbeError('invalid_selection');
-    const scope = { provider, model, accountId };
-    if (op === 'preview') return preview(scope);
+    const settings = inspection();
+    let models = settings.models;
+    let accountIds = settings.accountIds;
+    if (page && (op === 'preview' || op === 'start')) {
+      if (input.official !== undefined && typeof input.official !== 'boolean') throw new ProbeError('invalid_selection');
+      if (input.models !== undefined) {
+        if (!modelSelection(input.models)) throw new ProbeError('invalid_selection');
+        models = input.models.map(value => value.toLowerCase());
+      }
+    }
+    if (['preview', 'start'].includes(op) && input.accountIds !== undefined) {
+      if (!accountSelection(input.accountIds)) throw new ProbeError('invalid_selection');
+      accountIds = input.accountIds;
+    }
+    if (['preview', 'start'].includes(op) && (provider && provider !== 'codex' ||
+        model && (!model.startsWith('codex/') || !officialGPT(model)))) {
+      throw new ProbeError('invalid_selection');
+    }
+    const scope = { provider, model, accountId, models, accountIds };
+    if (op === 'preview') return preview(scope, page);
     if (op === 'state') {
       if (!providerLimit) await recoverBlocks();
+      const blocked = store.blocks(provider);
       return { version: 1, manage: gateway.canManage && !providerLimit,
         active: providerLimit ? null : active?.id ?? null, history: store.history(provider),
-        scheduled: !providerLimit && store.get(scheduleKey) !== null, shareSummary: !providerLimit && store.get(shareKey) === true,
-        blocked: store.blocks(provider) };
+        scheduled: !providerLimit && Boolean(settings.cron), shareSummary: false,
+        blocked: page ? labelsForPage(blocked) : blocked, ...(page ? { progress: progress() } : {}) };
     }
     if (op === 'details' && typeof runId === 'string' && jobId.test(runId) && Number.isSafeInteger(after) && after >= 0 &&
         (status === undefined || outcomes.includes(status))) {
       const value = store.details(runId, after, provider, status);
       if (providerLimit && !value.run?.total) throw new ProbeError('invalid_selection');
-      return value;
+      return page ? { ...value, rows: labelsForPage(value.rows),
+        runningRowIds: active?.id === runId ? [...active.running.keys()] : [] } : value;
     }
-    if (op === 'start') return start(scope);
-    if (providerLimit) throw new ProbeError('forbidden');
+    if (op === 'start') return start(async signal => targets(await catalog('codex', signal), scope));
+    if (providerLimit || !page && (op === 'inspection' || op === 'rerun')) throw new ProbeError('forbidden');
+    if (op === 'inspection') {
+      if (input.cron === undefined && input.models === undefined && input.accountIds === undefined) {
+        return { cron: settings.cron, models: settings.models, accountIds: settings.accountIds };
+      }
+      const selectedAccounts = input.accountIds === undefined ? settings.accountIds : input.accountIds;
+      if (typeof input.cron !== 'string' || input.cron.length > 128 || !modelSelection(input.models) || !accountSelection(selectedAccounts)) {
+        throw new ProbeError('invalid_request');
+      }
+      const cron = input.cron.trim().replace(/\s+/g, ' ');
+      if (cron && !parseCron(cron)) throw new ProbeError('invalid_cron');
+      if (!input.models.every(officialGPT)) throw new ProbeError('invalid_inspection_models');
+      saveInspection(cron, input.models, selectedAccounts);
+      return { cron, models: inspection().models, accountIds: inspection().accountIds };
+    }
+    if (op === 'rerun' && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds)) {
+      return rerun(runId, input.rowIds);
+    }
     if (op === 'modelScope') {
+      const fixedSol = settings.models.length === 1 && settings.models[0] === solModel;
       if (input.fixedSol !== undefined) {
         if (typeof input.fixedSol !== 'boolean') throw new ProbeError('invalid_request');
-        store.set(fixedSolKey, input.fixedSol);
+        if (input.fixedSol !== fixedSol) saveInspection(settings.cron, input.fixedSol ? [solModel] : []);
+        return { fixedSol: input.fixedSol };
       }
-      return { fixedSol: store.get(fixedSolKey) === true };
+      return { fixedSol };
     }
     if (op === 'cancel' && active && active.id === runId) { active.controller.abort(); return { stopped: true }; }
     if (op === 'schedule' && typeof input.enabled === 'boolean') {
-      if (input.enabled && store.get(scheduleKey) === null) store.set(scheduleKey, now());
-      if (!input.enabled) store.set(scheduleKey, null);
+      saveInspection(input.enabled ? settings.cron || defaultCron : '', settings.models);
       return { enabled: input.enabled };
     }
-    if (op === 'share' && typeof input.enabled === 'boolean') { store.set(shareKey, input.enabled); return { enabled: input.enabled }; }
+    if (op === 'share' && input.enabled === false) return { enabled: false };
+    if (op === 'share' && input.enabled === true) throw new ProbeError('forbidden');
     if (op === 'scheduledResult') return store.latestScheduled();
-    if (op === 'apply' && typeof runId === 'string' && jobId.test(runId) &&
-        Array.isArray(input.rowIds) && input.rowIds.length > 0 && input.rowIds.length <= 500 &&
-        input.rowIds.every(id => Number.isSafeInteger(id) && id > 0)) return change(input, scope, false);
+    if (op === 'apply' && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds)) return change(input, scope, false);
     if (op === 'restore' && Array.isArray(input.accountIds) && input.accountIds.length > 0 && input.accountIds.length <= 500 &&
         input.accountIds.every(id => typeof id === 'string' && opaqueId.test(id))) return change(input, scope, true);
     throw new ProbeError('invalid_request');
   }
 
   return { dispatch, tick, idle: () => active?.done, stop: () => active?.controller.abort(),
-    summary: () => store.get(shareKey) === true ? store.publicSummary() : { available: false } };
+    summary: () => ({ available: false }) };
 }

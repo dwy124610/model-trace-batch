@@ -78,12 +78,12 @@ export function createGateway({ url, secret, adminKey, fetcher = fetch }) {
     catch { throw new ProbeError(signal?.aborted ? 'cancelled' : stop.aborted ? 'timeout' : 'invalid_response'); }
   }
 
-  async function accounts(provider, withModels = true) {
+  async function accounts(provider, withModels = true, signal) {
     if (provider && !providerPattern.test(provider)) throw new ProbeError('invalid_selection');
     const query = new URLSearchParams();
     if (withModels) query.set('models', 'full');
     if (provider) query.set('provider', provider);
-    const response = await request(`/v1/magpie/accounts?${query}`);
+    const response = await request(`/v1/magpie/accounts?${query}`, { signal });
     if (!Array.isArray(response?.data)) throw new ProbeError('invalid_catalog');
     const counts = new Map();
     const rows = response.data.flatMap(item => {
@@ -100,8 +100,10 @@ export function createGateway({ url, secret, adminKey, fetcher = fetch }) {
       }) : [];
       const models = [...new Set(modelRows.map(({ ref }) => ref))];
       const lowEffort = new Set(modelRows.filter(({ low }) => low).map(({ ref }) => ref));
+      const login = typeof user === 'string' && user.length <= 320 && user.trim() && !/[\p{Cc}\p{Cf}]/u.test(user) ? user.trim() : null;
+      const displayLabel = kind === 'key' ? `API Key · ${id}` : login || `订阅 · ${id}`;
       return [{ accountId, nativeId: id, pin, provider: pid, kind, user: typeof user === 'string' ? user : undefined,
-        label: safeLabel(user, kind, id), enabled: item.on === true, models, lowEffort }];
+        label: safeLabel(user, kind, id), displayLabel, enabled: item.on === true, models, lowEffort }];
     });
     return rows.filter(item => counts.get(item.accountId) === 1);
   }

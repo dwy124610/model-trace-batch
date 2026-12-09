@@ -58,10 +58,16 @@ export function createStore(path) {
         run("UPDATE runs SET status = 'interrupted', reason = 'host_restarted', finishedAt = ? WHERE status = 'running'", now);
       })();
     },
-    hasSlot: slot => Boolean(get('SELECT id FROM runs WHERE slot = ?', slot)),
+    lastSlot() {
+      const saved = get("SELECT value FROM settings WHERE key = 'lastScheduledSlot'");
+      return saved ? JSON.parse(saved.value) : get('SELECT MAX(slot) AS value FROM runs').value;
+    },
     create(value) {
-      run("INSERT INTO runs (id, origin, slot, bank, startedAt, status) VALUES (?, ?, ?, ?, ?, 'running')",
-        value.id, value.origin, value.slot, value.bank, value.startedAt);
+      db.transaction(() => {
+        run("INSERT INTO runs (id, origin, slot, bank, startedAt, status) VALUES (?, ?, ?, ?, ?, 'running')",
+          value.id, value.origin, value.slot, value.bank, value.startedAt);
+        if (value.slot) run("INSERT INTO settings VALUES ('lastScheduledSlot', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(value.slot));
+      })();
     },
     addRows(id, targets) {
       const insert = db.query('INSERT INTO rows (runId, accountId, provider, label, model, expected, status, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id');
@@ -81,10 +87,11 @@ export function createStore(path) {
       })();
     },
     history(provider) {
-      const list = provider ? all('SELECT * FROM runs WHERE id IN (SELECT runId FROM rows WHERE provider = ?) ORDER BY startedAt DESC LIMIT 15', provider)
-        : all('SELECT * FROM runs ORDER BY startedAt DESC LIMIT 15');
+      const list = provider ? all('SELECT * FROM runs WHERE id IN (SELECT runId FROM rows WHERE provider = ?) ORDER BY startedAt DESC, rowid DESC LIMIT 10', provider)
+        : all('SELECT * FROM runs ORDER BY startedAt DESC, rowid DESC LIMIT 10');
       return list.map(value => summary(value, provider));
     },
+    progress: id => all("SELECT provider, COUNT(*) AS total, SUM(status != 'pending') AS completed FROM rows WHERE runId = ? GROUP BY provider ORDER BY provider", id),
     details(id, after, provider, status) {
       const [restriction, args] = filter(provider);
       return {
@@ -93,9 +100,10 @@ export function createStore(path) {
           id, after, ...args, ...(status ? [status] : [])).map(stored),
       };
     },
-    actionable(id, rowId, provider) {
+    actionable(id, rowId, provider, status = 'mismatch') {
       const found = get('SELECT rows.*, runs.bank, runs.status AS runStatus FROM rows JOIN runs ON runs.id = rows.runId WHERE rows.id = ? AND rows.runId = ?', rowId, id);
-      if (!found || found.status !== 'mismatch' || (provider && found.provider !== provider) || found.runStatus === 'running' ||
+      if (!found || found.status !== status || (provider && found.provider !== provider) || found.runStatus === 'running') return null;
+      if (status === 'mismatch' &&
           get('SELECT id FROM rows WHERE accountId = ? AND model = ? ORDER BY id DESC LIMIT 1', found.accountId, found.model)?.id !== rowId) return null;
       return found;
     },
@@ -111,11 +119,5 @@ export function createStore(path) {
     confirmBlock(accountId) { run('UPDATE blocked SET confirmed = 1 WHERE accountId = ?', accountId); },
     unblock(accountId) { run('DELETE FROM blocked WHERE accountId = ?', accountId); },
     latestScheduled: () => summary(finishedScheduled()),
-    publicSummary() {
-      const latest = finishedScheduled();
-      if (!latest) return { available: true, at: null, total: 0, anomalies: 0 };
-      const result = summary(latest);
-      return { available: true, at: result.finishedAt, total: result.total, anomalies: result.counts.mismatch };
-    },
   };
 }

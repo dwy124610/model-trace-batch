@@ -1,47 +1,104 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="modeltrace-page" content="__PAGE_KEY__"><title>模型指纹</title>
-  <link rel="stylesheet" href="style.css"><script type="module" src="app.js"></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="modeltrace-page" content="__PAGE_KEY__">
+  <title>gpt 降智指纹批检</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
 </head>
 <body>
   <main>
-    <header><h1>模型指纹</h1><p id="notice" role="status"></p></header>
-    <section aria-labelledby="scanTitle">
+    <header class="page-header">
+      <h1>gpt 降智指纹批检</h1>
+      <span id="connection" class="connection" hidden></span>
+      <p id="notice" role="status" class="notice" hidden></p>
+    </header>
+
+    <section class="card" aria-labelledby="scanTitle">
       <h2 id="scanTitle">批量检测</h2>
-      <div class="filters">
-        <label>供应商<select id="provider"><option value="">全部供应商</option></select></label>
-        <label>模型<select id="model"><option value="">全部模型</option></select></label>
-        <button id="start" class="primary" disabled>开始检测</button>
-        <button id="cancel" hidden>停止当前检测</button>
+      <p class="muted">仅检测官方 ChatGPT 订阅账号。</p>
+      <div class="toolbar scan-toolbar">
+        <div class="field" id="modelPicker">
+          <span id="modelLabel">验证模型</span>
+          <button class="select-trigger" type="button" id="model" aria-labelledby="modelLabel modelValue" aria-expanded="false" aria-controls="modelOptions" disabled>
+            <span id="modelValue">全部模型</span>
+          </button>
+          <div id="modelOptions" class="picker-menu" role="group" aria-labelledby="modelLabel" hidden></div>
+        </div>
+        <div class="actions scan-actions">
+          <button id="start" class="primary" type="button" disabled>开始检测</button>
+          <button id="cancel" type="button" disabled>停止检测</button>
+        </div>
       </div>
+      <details class="account-picker" open>
+        <summary id="accountSummary">检测账号 · 正在读取…</summary>
+        <div class="account-toolbar">
+          <label class="account-option"><input id="allAccounts" type="checkbox" checked disabled>全选</label>
+          <span class="muted">仅列出已启用的官方 ChatGPT 订阅账号</span>
+        </div>
+        <div id="accountOptions" class="account-list" role="group" aria-label="ChatGPT 账号列表"></div>
+      </details>
       <p id="estimate" class="muted">正在读取可检测范围…</p>
+      <div id="liveScan" class="live-scan" hidden>
+        <div id="liveSummary" class="live-summary" role="status"></div>
+        <progress id="liveBar" aria-label="检测进度"></progress>
+        <ul id="lanes" class="lanes" aria-label="ChatGPT 订阅检测进度"></ul>
+      </div>
+
+      <div class="inspection">
+        <div>
+          <h3>官方 ChatGPT 巡检</h3>
+          <p id="cronHelp" class="muted">自动巡检使用保存的账号和模型。Cron 留空时仅手动检测。</p>
+        </div>
+        <div class="toolbar">
+          <label class="field">巡检时间（北京时间）
+            <input id="cron" type="text" maxlength="128" placeholder="0 8,12,18 * * *" aria-describedby="cronHelp" autocomplete="off" spellcheck="false" disabled>
+          </label>
+          <button id="saveInspection" type="button" disabled>保存巡检设置</button>
+        </div>
+      </div>
     </section>
-    <section aria-labelledby="scheduleTitle">
-      <h2 id="scheduleTitle">官方 ChatGPT 巡检</h2>
-      <div class="filters"><label class="check"><input id="schedule" type="checkbox"> 每日 08:00、12:00、18:00（北京时间）</label>
-        <label class="check"><input id="fixedSol" type="checkbox" disabled> 手动检测和定时巡检仅验证 GPT-6.1-Sol</label>
-        <label class="check"><input id="share" type="checkbox"> 允许已配对的社区版读取巡检摘要</label></div>
-      <p class="muted">Magpie 恢复运行后补最近一个漏跑时段。</p>
-    </section>
-    <section aria-labelledby="resultsTitle">
-      <h2 id="resultsTitle">检测结果</h2>
-      <div class="filters">
-        <label>批次<select id="history"><option value="">暂无记录</option></select></label>
-        <label>结果<select id="status"><option value="">全部</option><option value="mismatch">建议屏蔽</option>
-          <option value="review">待复核</option><option value="failed">检测失败</option><option value="unsupported">未收录</option>
-          <option value="match">与参考一致</option></select></label>
-        <button id="block" class="danger" disabled>屏蔽选中账号</button>
+
+    <section class="card" aria-labelledby="resultsTitle">
+      <div class="results-heading">
+        <h2 id="resultsTitle">检测结果</h2>
+        <div class="toolbar results-toolbar">
+          <label class="field">批次
+            <span class="select-shell"><select id="history"><option value="">暂无记录</option></select></span>
+          </label>
+          <label class="field">结果
+            <span class="select-shell"><select id="status">
+              <option value="">全部结果</option><option value="review">待复核</option><option value="mismatch">建议屏蔽</option>
+              <option value="failed">检测失败</option><option value="unsupported">未收录</option><option value="match">与参考一致</option>
+            </select></span>
+          </label>
+          <div class="actions">
+            <button id="rerun" class="accent" type="button" disabled>二次校验</button>
+            <button id="block" class="danger" type="button" disabled>屏蔽选中账号</button>
+          </div>
+        </div>
       </div>
       <p id="progress" class="muted" role="status"></p>
+      <p id="selectedCount" class="selection-count" role="status" hidden></p>
       <div id="tableRegion" tabindex="0" role="region" aria-label="检测结果列表">
-        <table><thead><tr><th scope="col"><input id="all" type="checkbox" aria-label="选择当前列表的可屏蔽账号"></th><th scope="col">供应商 / 账号</th>
-          <th scope="col">预期模型</th><th scope="col">指纹候选</th><th scope="col">结果</th><th scope="col">操作</th></tr></thead><tbody id="rows"></tbody></table>
+        <table>
+          <thead><tr>
+            <th scope="col"><input id="all" type="checkbox" aria-label="选择当前列表中可操作的结果" disabled></th>
+            <th scope="col">账号</th><th scope="col">预期模型</th><th scope="col">指纹候选</th>
+            <th scope="col">结果</th><th scope="col">操作</th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
       </div>
-      <button id="more" hidden>加载更多</button>
+      <button id="more" type="button" hidden>加载更多</button>
     </section>
-    <section id="restoreSection" hidden aria-labelledby="restoreTitle"><h2 id="restoreTitle">已屏蔽账号</h2><ul id="blocked"></ul></section>
+
+    <section class="card" id="restoreSection" hidden aria-labelledby="restoreTitle">
+      <h2 id="restoreTitle">已屏蔽账号</h2>
+      <ul id="blocked" class="blocked-list"></ul>
+    </section>
   </main>
 </body>
 </html>
