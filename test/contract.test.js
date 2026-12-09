@@ -8,7 +8,7 @@ test('authenticated summary has an independent read-only capability', async () =
   const full = 'a'.repeat(43), summary = 'b'.repeat(43);
   const server = serveModelTrace({ port, fullToken: full, summaryToken: summary, scanner: {
     summary: () => ({ available: true, at: 1, total: 8, anomalies: 2 }),
-    dispatch: (body, _, page) => ({ op: body.op, ...(page ? { page } : {}) }),
+    dispatch: (body, _, page, mobile) => ({ op: body.op, ...(page ? { page } : {}), ...(mobile ? { mobile } : {}) }),
   } });
   const call = (route, key, origin) => fetch(`http://127.0.0.1:${port}/v1/${route}`, { method: 'POST',
     headers: { 'X-ModelTrace-Service': key, 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) },
@@ -22,7 +22,7 @@ test('authenticated summary has an independent read-only capability', async () =
     expect((await call('mobile', summary)).status).toBe(403);
     expect((await call('summary', full)).status).toBe(403);
     expect((await call('mobile', full, 'null')).status).toBe(403);
-    expect(await (await call('mobile', full)).json()).toEqual({ op: 'apply' });
+    expect(await (await call('mobile', full)).json()).toEqual({ op: 'apply', mobile: true });
     const root = `http://127.0.0.1:${port}`;
     const html = await (await fetch(root)).text();
     const pageKey = html.match(/name="modeltrace-page" content="([\w-]{43})"/)?.[1];

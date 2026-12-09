@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-model-trace-batch",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Batch fingerprint checks for official ChatGPT subscriptions in your local Magpie gateway.",
   "type": "module",
   "main": "./src/index.js",

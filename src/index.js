@@ -45,7 +45,7 @@ export function serveModelTrace({ port, scanner, fullToken, summaryToken, report
     'Content-Security-Policy': `default-src 'none'; script-src 'self' ${origin}; style-src 'self' ${origin}; connect-src 'self' ${origin}; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* app: wails: http://wails.localhost; base-uri 'none'; form-action 'none'`,
   };
   return Bun.serve({
-    hostname: '127.0.0.1', port, idleTimeout: 60, maxRequestBodySize: 12_288,
+    hostname: '127.0.0.1', port, idleTimeout: 60, maxRequestBodySize: 160_000,
     async fetch(request) {
       if (request.headers.get('host') !== `127.0.0.1:${port}`) return new Response('Forbidden', { status: 403 });
       const { pathname } = new URL(request.url);
@@ -73,7 +73,7 @@ export function serveModelTrace({ port, scanner, fullToken, summaryToken, report
           const body = await request.json();
           if (pathname === '/v1/reports') return json(await scanner.reports(body?.input));
           return json(await scanner.dispatch(pathname === '/v1/mobile' ? body?.input : body,
-            pathname === '/v1/mobile' ? body?.providerLimit : undefined, pathname === '/v1/page'));
+            pathname === '/v1/mobile' ? body?.providerLimit : undefined, pathname === '/v1/page', pathname === '/v1/mobile'));
         } catch (error) {
           if (error instanceof ProbeError) {
             const status = ['admin_required', 'forbidden'].includes(error.code) ? 403 : ['run_busy', 'write_busy'].includes(error.code) ? 409

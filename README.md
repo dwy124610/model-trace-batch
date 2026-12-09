@@ -37,7 +37,7 @@ python3 scripts/install-local-plugin.py --verify
 
 自用版管家通过本机只读授权读取巡检报告。卡片可以打开对应批次，系统提醒使用管家和手机已有的通知设置。
 
-桌面独立安装默认关闭桥接。使用已安装的 Magpie Mobile 自用桥接时，可在本插件的 Magpie 选项里设置 `mobileBridge: true` 并重启插件宿主。桥接读取本机权限为 `0600` 的 `mobile-v1.json`，凭独立口令调用回环接口来读取批次、运行复检和提交可归因的网关异常。桌面启用「Luna 异常复核」后可以查看建议，并对每个账号单独确认停用。已由插件管理的停用账号经复检验证恢复后可重新启用。手动停用的账号由用户管理。
+桌面独立安装默认关闭桥接。使用 Magpie Mobile 自用版时，在本插件选项设为 `mobileBridge: true` 并重启宿主，或运行 `python3 scripts/install-local-plugin.py --enable-mobile-bridge`。已配对手机可选择账号和模型、开始或停止检测、二次校验以及保存巡检设置。停用需要本机管理网关键，并由用户逐个确认。桥接凭本机私有的 `mobile-v1.json` 调用回环接口。已由插件管理的停用账号经复检验证恢复后可重新启用。
 
 ## 开发
 

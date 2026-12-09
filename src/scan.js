@@ -149,8 +149,8 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     return { ...result,
       accountOptions: relevant.map(account => ({ id: account.accountId,
         label: account.displayLabel ?? account.label, enabled: account.enabled })),
-      ...(page ? { modelOptions: [...new Set(relevant.flatMap(account => account.models.filter(officialGPT).map(modelName)))].sort() }
-        : { selectedAccountIds: scope.accountIds }) };
+      modelOptions: [...new Set(relevant.flatMap(account => account.models.filter(officialGPT).map(modelName)))].sort(),
+      ...(!page ? { selectedAccountIds: scope.accountIds } : {}) };
   }
 
   async function challenge(target, question, signal) {
@@ -358,10 +358,12 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     } finally { changing = false; }
   }
 
-  async function dispatch(input, providerLimit, page = false) {
+  async function dispatch(input, providerLimit, page = false, mobile = false) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ProbeError('invalid_request');
     const { op, runId, after = 0, model, accountId, status, resultStatus, mode, includeAccounts } = input;
     const provider = input.provider ?? providerLimit;
+    const mobileControls = mobile && !providerLimit;
+    const controls = page || mobileControls;
     if ((provider !== undefined && (typeof provider !== 'string' || !providerId.test(provider) || providerLimit && providerLimit !== provider)) ||
         (model !== undefined && (typeof model !== 'string' || model.length > 230 || !model.includes('/') || provider && !model.startsWith(provider + '/'))) ||
         (accountId !== undefined && (typeof accountId !== 'string' || !opaqueId.test(accountId)))) throw new ProbeError('invalid_selection');
@@ -370,11 +372,11 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       return guard.accept(input.events);
     }
     if (op === 'guardConfig') {
-      if (!page || providerLimit) throw new ProbeError('forbidden');
+      if (!controls || providerLimit) throw new ProbeError('forbidden');
       return input.enabled === undefined ? { enabled: guard.enabled() } : guard.configure(input.enabled);
     }
     if (op === 'guardStop') {
-      if (!page || providerLimit) throw new ProbeError('forbidden');
+      if (!controls || providerLimit || (!page && input.confirmed !== true)) throw new ProbeError('forbidden');
       if (active || changing || guard.busy()) throw new ProbeError('write_busy');
       changing = true;
       try { return { stopped: await guard.confirmStop(input.caseId) }; }
@@ -393,7 +395,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     const settings = inspection();
     let models = settings.models;
     let accountIds = settings.accountIds;
-    if (page && (op === 'preview' || op === 'start')) {
+    if (controls && (op === 'preview' || op === 'start')) {
       if (input.official !== undefined && typeof input.official !== 'boolean') throw new ProbeError('invalid_selection');
       if (input.models !== undefined) {
         if (!modelSelection(input.models)) throw new ProbeError('invalid_selection');
@@ -419,6 +421,9 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
         active: providerLimit ? null : active?.id ?? null, history: store.history(provider),
         scheduled: !providerLimit && Boolean(settings.cron), shareSummary: false,
         blocked: page ? labelsForPage(blocked) : blocked,
+        ...(mobileControls ? { mobileControls: true, progress: progress(), guardEnabled: guard.enabled(),
+          guardHistory: guard.history().map(({ id, accountId, label, model, stage, at, detail }) =>
+            ({ id, accountId, label, model, stage, at, detail })) } : {}),
         ...(page ? { progress: progress(), guardEnabled: guard.enabled(), guardHistory: labelsForPage(guard.history()) } : {}) };
     }
     if (op === 'details' && typeof runId === 'string' && jobId.test(runId) && Number.isSafeInteger(after) && after >= 0 &&
@@ -440,7 +445,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       return page ? { ...value, changes: labelsForPage(value.changes) } : value;
     }
     if (op === 'start') return start(async signal => targets(await catalog('codex', signal), scope));
-    if (providerLimit || !page && (op === 'inspection' || op === 'rerun')) throw new ProbeError('forbidden');
+    if (providerLimit || !controls && (op === 'inspection' || op === 'rerun')) throw new ProbeError('forbidden');
     if (op === 'inspection') {
       if (input.cron === undefined && input.models === undefined && input.accountIds === undefined) {
         return { cron: settings.cron, models: settings.models, accountIds: settings.accountIds };
@@ -476,20 +481,24 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       saveInspection(input.enabled ? settings.cron || defaultCron : '', settings.models, ids);
       return { enabled: input.enabled };
     }
-    if (op === 'concurrency' && page) {
+    if (op === 'concurrency' && controls) {
       if (input.limit !== undefined) {
         if (input.limit !== null && (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 6)) {
           throw new ProbeError('invalid_concurrency');
         }
         store.set(concurrencyKey, input.limit);
       }
-      return { limit: store.get(concurrencyKey) };
+      return { limit: store.get(concurrencyKey) ?? null };
     }
     if (op === 'share' && input.enabled === false) return { enabled: false };
     if (op === 'share' && input.enabled === true) throw new ProbeError('forbidden');
     if (op === 'scheduledResult') return store.latestScheduled();
-    if (op === 'apply' && page && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds) &&
-        input.rowIds.length === 1) return change(input, scope, false);
+    if (op === 'apply') {
+      if (mobile && !page && input.confirmed !== true) throw new ProbeError('forbidden');
+      if (controls && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds) && input.rowIds.length === 1) {
+        return change(input, scope, false);
+      }
+    }
     if (op === 'restore' && Array.isArray(input.accountIds) && input.accountIds.length > 0 && input.accountIds.length <= 500 &&
         input.accountIds.every(id => typeof id === 'string' && opaqueId.test(id))) return change(input, scope, true);
     throw new ProbeError('invalid_request');

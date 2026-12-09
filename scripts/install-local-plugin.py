@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -108,10 +109,11 @@ def write_registry(expected, replacement):
         temp.unlink(missing_ok=True)
 
 
-def request(port, path, data=None, token=None):
+def request(port, path, data=None, token=None, *, service=False):
     client = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
     try:
-        headers = {'Content-Type': 'application/json', 'X-ModelTrace-Page': token} if data is not None else {}
+        header = 'X-ModelTrace-Service' if service else 'X-ModelTrace-Page'
+        headers = {'Content-Type': 'application/json', header: token} if data is not None else {}
         client.request('GET' if data is None else 'POST', path, body=data, headers=headers)
         response = client.getresponse()
         if response.status != 200:
@@ -133,7 +135,22 @@ def runtime(port):
     return token, state
 
 
-def verify_runtime(port, release, previous_token=None, check_scope=False):
+def verify_mobile(port):
+    path = CONFIG / 'model-trace-batch' / 'mobile-v1.json'
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as descriptor:
+        info = os.fstat(descriptor.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 512:
+            raise ValueError('手机桥接授权文件权限不正确')
+        endpoint = json.load(descriptor)
+    key = endpoint.get('key')
+    if endpoint.get('version') != 1 or endpoint.get('port') != port or not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', key):
+        raise ValueError('手机桥接授权文件无效')
+    state = json.loads(request(port, '/v1/mobile', b'{"input":{"op":"state"}}', key, service=True))
+    if state.get('mobileControls') is not True:
+        raise ValueError('批检服务尚未启用手机操作')
+
+
+def verify_runtime(port, release, previous_token=None, check_scope=False, check_mobile=False):
     expected = {file: (release / 'web' / file).read_bytes() for file in ('app.js', 'style.css')}
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
@@ -144,6 +161,8 @@ def verify_runtime(port, release, previous_token=None, check_scope=False):
                     scope = json.loads(request(port, '/v1/page', b'{"op":"modelScope"}', key))
                     if not isinstance(scope.get('fixedSol'), bool):
                         raise ValueError('扫描器尚未加载模型范围选项')
+                if check_mobile:
+                    verify_mobile(port)
                 return
         except (OSError, ValueError, http.client.HTTPException):
             pass
@@ -155,7 +174,7 @@ def verify_native(port, pid):
     print(command(['swift', str(NATIVE), str(port), pid]).strip())
 
 
-def deploy(verify_only):
+def deploy(verify_only, enable_mobile):
     pid = command(['swift', str(NATIVE), '--locate']).strip()
     if not pid.isdecimal():
         raise ValueError('未找到可验收的 Magpie 原生窗口')
@@ -171,7 +190,7 @@ def deploy(verify_only):
         if verify_only:
             if not row:
                 raise ValueError('Magpie 尚未启用 gpt 降智指纹批检')
-            verify_runtime(port, installed_package(row))
+            verify_runtime(port, installed_package(row), check_mobile=enable_mobile)
             verify_native(port, pid)
             return
 
@@ -179,6 +198,7 @@ def deploy(verify_only):
         if (ENTRY.exists() or old_release) and (not old_release or old_release.parent != RELEASES.resolve()):
             raise ValueError('固定入口被非发行目录占用')
         migrating = not row or row['spec'] != str(ENTRY)
+        enabling = enable_mobile and ((row or {}).get('options') or {}).get('mobileBridge') is not True
         old_package = installed_package(row).resolve() if row else None
         try:
             old_token, state = runtime(port)
@@ -187,8 +207,8 @@ def deploy(verify_only):
         with tempfile.TemporaryDirectory(prefix='.stage-', dir=RELEASES) as directory:
             temp = Path(directory)
             release = stage(temp)
-            if not migrating and old_release == release and old_token:
-                verify_runtime(port, release, check_scope=True)
+            if not migrating and not enabling and old_release == release and old_token:
+                verify_runtime(port, release, check_scope=True, check_mobile=enable_mobile)
                 verify_native(port, pid)
                 print('当前发行包已安装。')
                 return
@@ -199,22 +219,23 @@ def deploy(verify_only):
             try:
                 point_to(release, temp)
                 point_at_release = True
-                if migrating:
+                if migrating or enabling:
                     if row is None:
-                        existing = next((item for item in config['plugins'] if item['spec'] == str(ENTRY)), None)
-                        if existing is not None:
-                            existing.pop('off', None)
-                        else:
-                            config['plugins'].append({'spec': str(ENTRY)})
-                    else:
-                        row['spec'] = str(ENTRY)
+                        row = next((item for item in config['plugins'] if item['spec'] == str(ENTRY)), None)
+                        if row is None:
+                            row = {'spec': str(ENTRY)}
+                            config['plugins'].append(row)
+                        row.pop('off', None)
+                    row['spec'] = str(ENTRY)
+                    if enable_mobile:
+                        row['options'] = {**(row.get('options') or {}), 'mobileBridge': True}
                     candidate = (json.dumps(config, ensure_ascii=False, indent=2) + '\n').encode()
                     write_registry(original, candidate)
                     replacement = candidate
                 else:
                     command(['magpie', 'plugin', 'off', str(ENTRY)])
                     command(['magpie', 'plugin', 'on', str(ENTRY)])
-                verify_runtime(port, release, old_token, check_scope=True)
+                verify_runtime(port, release, old_token, check_scope=True, check_mobile=enable_mobile)
                 verify_native(port, pid)
             except (OSError, ValueError, KeyError, KeyboardInterrupt, subprocess.SubprocessError) as error:
                 if not point_at_release:
@@ -239,7 +260,9 @@ def deploy(verify_only):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--verify', action='store_true', help='仅核对已安装的服务和原生入口')
+    parser.add_argument('--enable-mobile-bridge', action='store_true', help='启用并核对已配对手机的检测操作')
     try:
-        deploy(parser.parse_args().verify)
+        flags = parser.parse_args()
+        deploy(flags.verify, flags.enable_mobile_bridge)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, tarfile.TarError) as error:
         parser.exit(1, f'本机部署未完成。{error}\n')

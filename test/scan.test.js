@@ -289,10 +289,15 @@ describe('batch service', () => {
     expect(rows).toHaveLength(4);
     expect(JSON.stringify(rows)).not.toContain('nativeId');
     const block = rowIds => scanner.dispatch({ op: 'apply', runId: scheduled.id, rowIds }, undefined, true);
+    const mobileBlock = (rowIds, confirmed, provider) =>
+      scanner.dispatch({ op: 'apply', runId: scheduled.id, rowIds, confirmed }, provider, false, true);
     await expect(block([rows[0].id, rows[1].id])).rejects.toMatchObject({ code: 'invalid_request' });
     await expect(scanner.dispatch({ op: 'apply', runId: scheduled.id, rowIds: [rows[0].id] })).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(mobileBlock([rows[0].id], undefined)).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(mobileBlock([rows[0].id, rows[1].id], true)).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(mobileBlock([rows[0].id], true, 'codex')).rejects.toMatchObject({ code: 'forbidden' });
     expect(updates).toHaveLength(0);
-    expect((await block([rows[0].id])).results[0].status).toBe('blocked');
+    expect((await mobileBlock([rows[0].id], true)).results[0].status).toBe('blocked');
     expect((await block([9999])).results[0].status).toBe('stale');
     expect(accounts[0].enabled).toBe(false);
     await expect(scanner.dispatch({ op: 'restore', accountIds: [rows[0].accountId] }, 'codex')).rejects.toThrow('forbidden');
@@ -312,6 +317,35 @@ describe('batch service', () => {
     await expect(scanner.dispatch({ op: 'start', provider: 'other' })).rejects.toMatchObject({ code: 'invalid_selection' });
     expect(currentSlot(Date.parse('2026-12-10T02:00:00+08:00'))).toBe('2026-12-09T18:00:00+08:00');
     store.close();
+  });
+
+  test('authorized mobile controls use the same model scope, settings and batches as the desktop', async () => {
+    const store = createStore(':memory:');
+    const account = managed('codex', 'a', ['codex/gpt-6-luna', 'codex/gpt-6.1-sol'], 'account');
+    const scanner = createScanner({ store, sleep: skipDelay, scorer: () => accepted('gpt-6-luna'),
+      gateway: { accounts: async () => [account], probe: async (_, question) => output(question) } });
+    const call = (input, scope) => scanner.dispatch(input, scope, false, true);
+    try {
+      expect(await call({ op: 'state' })).toHaveProperty('mobileControls', true);
+      expect(await call({ op: 'state' }, 'codex')).not.toHaveProperty('mobileControls');
+      await expect(scanner.reports({ op: 'inspection', cron: '', models: [] })).rejects.toMatchObject({ code: 'forbidden' });
+      await expect(call({ op: 'concurrency', limit: 1 }, 'codex')).rejects.toMatchObject({ code: 'forbidden' });
+      await expect(call({ op: 'inspection', cron: 'not a cron', models: [], accountIds: [account.accountId] }))
+        .rejects.toMatchObject({ code: 'invalid_cron' });
+      expect(await call({ op: 'concurrency', limit: 2 })).toEqual({ limit: 2 });
+      expect(await scanner.dispatch({ op: 'concurrency' }, undefined, true)).toEqual({ limit: 2 });
+      await call({ op: 'inspection', cron: '0 8 * * *', models: ['gpt-6-luna'], accountIds: [account.accountId] });
+      const scope = { models: ['gpt-6.1-sol'], accountIds: [account.accountId] };
+      expect(await call({ op: 'preview', includeAccounts: true, ...scope })).toMatchObject({
+        total: 1, modelOptions: ['gpt-6-luna', 'gpt-6.1-sol'], models: ['codex/gpt-6.1-sol'],
+      });
+      const { runId } = await call({ op: 'start', ...scope });
+      expect(await call({ op: 'start', ...scope })).toEqual({ runId, reused: true });
+      await scanner.idle();
+      expect(await call({ op: 'details', runId })).toMatchObject({ rows: [{ model: 'codex/gpt-6.1-sol' }] });
+      expect(await call({ op: 'rerun', runId, rowIds: [999] })).toEqual({ runId: null, stale: [999] });
+      expect(await scanner.dispatch({ op: 'inspection' }, undefined, true)).toMatchObject({ models: ['gpt-6-luna'] });
+    } finally { await scanner.idle(); store.close(); }
   });
 
   test('manual and cron batches use saved model choices and expose only ten recent batches', async () => {
