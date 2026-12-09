@@ -14,12 +14,12 @@ export function createStore(path) {
     CREATE TABLE IF NOT EXISTS runs (
       id TEXT PRIMARY KEY, origin TEXT NOT NULL, slot TEXT UNIQUE, bank TEXT NOT NULL,
       startedAt INTEGER NOT NULL, finishedAt INTEGER, status TEXT NOT NULL,
-      reason TEXT
+      reason TEXT, mode TEXT
     );
     CREATE TABLE IF NOT EXISTS rows (
       id INTEGER PRIMARY KEY AUTOINCREMENT, runId TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
       accountId TEXT NOT NULL, provider TEXT NOT NULL, label TEXT NOT NULL, model TEXT NOT NULL, expected TEXT,
-      status TEXT NOT NULL, reason TEXT, evidence TEXT, UNIQUE(runId, accountId, model)
+      status TEXT NOT NULL, reason TEXT, evidence TEXT, recovery TEXT, UNIQUE(runId, accountId, model)
     );
     CREATE INDEX IF NOT EXISTS rows_run ON rows(runId, id);
     CREATE INDEX IF NOT EXISTS rows_account ON rows(accountId, model, id DESC);
@@ -31,6 +31,8 @@ export function createStore(path) {
   if (!db.query('PRAGMA table_info(blocked)').all().some(column => column.name === 'confirmed')) {
     db.exec('ALTER TABLE blocked ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 1');
   }
+  if (!db.query('PRAGMA table_info(runs)').all().some(column => column.name === 'mode')) db.exec('ALTER TABLE runs ADD COLUMN mode TEXT');
+  if (!db.query('PRAGMA table_info(rows)').all().some(column => column.name === 'recovery')) db.exec('ALTER TABLE rows ADD COLUMN recovery TEXT');
   const get = (sql, ...args) => db.query(sql).get(...args);
   const all = (sql, ...args) => db.query(sql).all(...args);
   const run = (sql, ...args) => db.query(sql).run(...args);
@@ -62,8 +64,8 @@ export function createStore(path) {
     },
     hasSlot: slot => Boolean(get('SELECT id FROM runs WHERE slot = ?', slot)),
     create(value) {
-      run("INSERT INTO runs (id, origin, slot, bank, startedAt, status) VALUES (?, ?, ?, ?, ?, 'running')",
-        value.id, value.origin, value.slot, value.bank, value.startedAt);
+      run("INSERT INTO runs (id, origin, slot, bank, startedAt, status, mode) VALUES (?, ?, ?, ?, ?, 'running', ?)",
+        value.id, value.origin, value.slot, value.bank, value.startedAt, value.mode ?? null);
     },
     addRows(id, targets) {
       const insert = db.query('INSERT INTO rows (runId, accountId, provider, label, model, expected, status, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id');
@@ -71,8 +73,8 @@ export function createStore(path) {
         t.expected ? 'pending' : 'unsupported', t.expected ? null : 'not_in_bank').id))();
     },
     record(id, result) {
-      run("UPDATE rows SET status = ?, reason = ?, evidence = ? WHERE id = ? AND status = 'pending'", result.status,
-        result.reason ?? null, result.evidence ? JSON.stringify(result.evidence) : null, id);
+      run("UPDATE rows SET status = ?, reason = ?, evidence = ?, recovery = ? WHERE id = ? AND status = 'pending'", result.status,
+        result.reason ?? null, result.evidence ? JSON.stringify(result.evidence) : null, result.recovery ?? null, id);
     },
     finish(id, status, reason, now) {
       db.transaction(() => {

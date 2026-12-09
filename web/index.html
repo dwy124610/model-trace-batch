@@ -14,9 +14,11 @@
         <label>供应商<select id="provider"><option value="">全部供应商</option></select></label>
         <label>模型<select id="model"><option value="">全部模型</option></select></label>
         <button id="start" class="primary" disabled>开始检测</button>
+        <button id="recheck" type="button" disabled aria-describedby="recheckHelp">复检未启用账号</button>
         <button id="cancel" hidden>停止当前检测</button>
       </div>
       <p id="estimate" class="muted">正在读取可检测范围…</p>
+      <p id="recheckHelp" class="muted">检查所有未启用的官方 ChatGPT 订阅。自动处置开启时，复检通过的自动隔离账号会恢复。</p>
       <div class="filters">
         <label>并发账号上限
           <input id="concurrency" type="number" inputmode="numeric" min="1" step="1" placeholder="全部账号" aria-describedby="concurrencyHelp" disabled>
@@ -28,7 +30,7 @@
     <section aria-labelledby="scheduleTitle">
       <h2 id="scheduleTitle">官方 ChatGPT 巡检</h2>
       <label class="check"><input id="lunaGuard" type="checkbox" disabled> 业务请求失败后检测 Luna 并自动停用或恢复账号</label>
-      <p class="muted">官方 ChatGPT 账号的请求最终返回 5xx 后，连续两轮高置信度检出 Luna 才会停用。定时巡检确认该账号恢复为非 Luna 后重新启用。</p>
+      <p class="muted">业务请求最终返回 5XX 后发起定向复核。确认两轮 Luna 指纹，或确认探针命中账号且报错、超时或达到 120 秒时，自动停用该账号。定时巡检和手动复检可确认恢复。</p>
       <p id="guardHistory" class="muted" aria-live="polite"></p>
       <div class="filters"><label class="check"><input id="schedule" type="checkbox"> 每日 08:00、12:00、18:00（北京时间）</label>
         <label class="check"><input id="fixedSol" type="checkbox" disabled> 手动检测和定时巡检仅验证 GPT-6.1-Sol</label>

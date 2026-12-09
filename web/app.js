@@ -6,9 +6,12 @@ const reasons = { rate_limited: '供应商限流', forbidden: '权限不足', ti
   admin_required: '本机尚未配置管理网关键', invalid_sample: '有效数字样本不足', repeat_unconfirmed: '复测未确认差异',
   outside_library_or_incompatible: '库外或条件不兼容', insufficient_margin_over_rival: '近似候选难区分',
   below_absolute_probability_floor: '相似度不足', gateway_unavailable: '网关暂不可用', no_targets: '暂无可检测账号',
-  unattributed: '指纹置信度不可用', invalid_concurrency: '并发账号上限必须是正整数，留空使用全部账号。' };
+  unattributed: '指纹置信度不可用', invalid_concurrency: '并发账号上限必须是正整数，留空使用全部账号。',
+  run_busy: '当前有检测或账号操作，请完成后重试。', write_busy: '当前有检测或账号操作，请完成后重试。' };
+const lunaReason = reason => reason === 'luna_timeout' ? '请求达到 120 秒'
+  : reason === 'luna_request_error' ? '模型请求报错' : reason?.startsWith('luna_http_') ? 'HTTP ' + reason.slice(10) : '';
 const format = value => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' }).format(value);
-let state, selectedRun = '', cursor = 0, shown = [], busy = false, revision = 0, loadedRun = null, loadedBank, fixedSol = false;
+let state, selectedRun = '', cursor = 0, shown = [], busy = false, revision = 0, loadedRun = null, loadedBank, loadedMode, fixedSol = false;
 const selected = new Set();
 const notice = text => { el('notice').textContent = text; };
 const scope = () => ({ provider: el('provider').value || undefined, model: el('model').value || undefined });
@@ -42,7 +45,7 @@ async function preview(refreshModels = true) {
   el('start').disabled = !data.supported || Boolean(state?.active);
 }
 
-const canBlock = row => row.status === 'mismatch' && !row.blocked && loadedBank === state?.bank &&
+const canBlock = row => loadedMode !== 'disabled' && row.status === 'mismatch' && !row.blocked && loadedBank === state?.bank &&
   loadedRun === selectedRun && loadedRun !== state?.active;
 
 function updateActions() {
@@ -81,7 +84,16 @@ function draw() {
     cell(row, entry.model || '—', entry.expected ?? undefined);
     const evidence = entry.evidence?.at(-1);
     cell(row, evidence?.candidate ?? '—', evidence?.candidate ? `评分 ${(evidence.score * 100).toFixed(1)}%` : undefined);
-    cell(row, entry.blocked ? '已屏蔽' : labels[entry.status], reasons[entry.reason]);
+    const anomaly = lunaReason(entry.reason);
+    const lunaFingerprint = entry.status === 'mismatch' && entry.evidence?.length === 2 &&
+      entry.evidence.every(item => /^gpt-[\d.]+-luna$/.test(item.accepted ?? ''));
+    const result = anomaly || lunaFingerprint ? 'Luna 降智' : loadedMode === 'disabled'
+      ? ({ match: '已验证非 Luna', mismatch: '已验证非 Luna', unsupported: '无法复检' }[entry.status] ?? labels[entry.status])
+      : labels[entry.status];
+    const recovery = entry.recovery === 'restored' ? '已恢复'
+      : entry.recovery === 'restore_unconfirmed' ? '恢复未确认'
+      : entry.blocked ? '已屏蔽' : loadedMode === 'disabled' ? '复检时未启用' : '';
+    cell(row, result, [anomaly || reasons[entry.reason], recovery].filter(Boolean).join(' · '));
     const actions = row.insertCell();
     if (entry.expected && (!fixedSol || entry.expected === 'gpt-6.1-sol') && entry.status !== 'pending' && !state?.active) {
       const action = document.createElement('button'); action.textContent = '复测';
@@ -102,9 +114,14 @@ async function details(append = false) {
   cursor = rows.at(-1)?.id ?? 0;
   loadedRun = id;
   loadedBank = run.bank;
+  loadedMode = run.mode;
   el('more').hidden = rows.length !== 60;
   const running = run.status === 'running' && state?.active === id ? ` · 同时检测 ${state.running} 个账号` : '';
-  el('progress').textContent = `${labels[run.status]} · 已处理 ${run.total - run.counts.pending}/${run.total}${running} · 建议屏蔽 ${run.counts.mismatch} · 待复核 ${run.counts.review} · 失败 ${run.counts.failed} · 未收录 ${run.counts.unsupported}${run.reason ? ' · ' + (reasons[run.reason] ?? '') : ''}`;
+  const empty = run.mode === 'disabled' && run.reason === 'no_targets' ? '没有未启用的官方 ChatGPT 订阅账号' : reasons[run.reason];
+  const outcomes = run.mode === 'disabled'
+    ? `待复核 ${run.counts.review} · 请求异常 ${run.counts.failed} · 无法复检 ${run.counts.unsupported}`
+    : `建议屏蔽 ${run.counts.mismatch} · 待复核 ${run.counts.review} · 失败 ${run.counts.failed} · 未收录 ${run.counts.unsupported}`;
+  el('progress').textContent = `${labels[run.status]} · 已处理 ${run.total - run.counts.pending}/${run.total}${running} · ${outcomes}${empty ? ' · ' + empty : ''}`;
   draw();
 }
 
@@ -116,12 +133,13 @@ async function refresh() {
   el('guardHistory').textContent = (state.guardHistory ?? []).slice(-3).reverse()
     .map(item => `${format(Date.parse(item.updatedAt))} · ${item.label} · HTTP ${item.statusCode} · ${item.detail}`).join(' ｜ ');
   el('cancel').hidden = !state.active;
+  el('recheck').disabled = Boolean(state.active);
   if (state.active) el('start').disabled = true;
   else if (previous?.active) safe(preview);
   el('schedule').checked = state.scheduled;
   el('share').checked = state.shareSummary;
   const history = el('history');
-  options(history, state.history.map(run => ({ id: run.id, name: `${format(run.startedAt)} · ${run.origin === 'scheduled' ? '巡检' : '手动'} · ${labels[run.status]}` })), '选择批次');
+  options(history, state.history.map(run => ({ id: run.id, name: `${format(run.startedAt)} · ${run.mode === 'disabled' ? '未启用复检' : run.origin === 'scheduled' ? '巡检' : '手动'} · ${labels[run.status]}` })), '选择批次');
   selectedRun = state.history.some(run => run.id === selectedRun) ? selectedRun : state.history[0]?.id ?? '';
   history.value = selectedRun;
   const blocked = el('blocked');
@@ -142,16 +160,21 @@ async function refresh() {
 async function start(filter) {
   if (busy) return;
   busy = true;
-  el('start').disabled = true;
+  el('start').disabled = el('recheck').disabled = true;
   try {
     const result = await send('start', filter);
     selectedRun = result.runId;
     el('status').value = '';
     selected.clear();
     await refresh();
-  } finally { busy = false; }
+  } finally {
+    busy = false;
+    el('recheck').disabled = Boolean(state?.active);
+    if (!state?.active) safe(preview);
+  }
 }
 el('start').onclick = () => safe(() => start(scope()));
+el('recheck').onclick = () => safe(() => start({ mode: 'disabled' }));
 el('cancel').onclick = () => safe(async () => { await send('cancel', { runId: state.active }); await refresh(); });
 el('provider').onchange = () => { el('model').value = ''; safe(preview); };
 el('model').onchange = () => safe(() => preview(false));

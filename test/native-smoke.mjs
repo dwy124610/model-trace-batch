@@ -31,10 +31,13 @@ const env = { ...process.env, XDG_CONFIG_HOME: join(scratch, 'config'), XDG_CACH
 delete env.MAGPIE_MODEL_TRACE_ADMIN_KEY;
 
 const seen = new Set();
+let status = 200, delay = 0;
 const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
   if (req.method !== 'POST') return Response.json({ object: 'list', data: [{ object: 'model', id: 'gpt-6-luna', owned_by: 'fixture' }] });
   const body = await req.json();
   seen.add(req.headers.get('authorization'));
+  if (delay) await Bun.sleep(delay);
+  if (status !== 200) return Response.json({ error: { message: 'Synthetic upstream error' } }, { status });
   const prompt = body.messages?.at(-1)?.content ?? '';
   const count = Number(String(prompt).match(/(3[0-4][0-9]) 个/)?.[1] ?? 325);
   return Response.json({ id: 'chatcmpl-fixture-' + randomUUID(), object: 'chat.completion', created: 1, model: 'gpt-6-luna',
@@ -85,6 +88,8 @@ try {
   assert.equal(await gateway.update(accounts[0], false), false);
   const disabled = (await gateway.accounts('modeltrace-fixture', false)).find(account => account.accountId === accounts[0].accountId);
   assert.equal(disabled.enabled, false);
+  assert(sample(await gateway.probe({ ...disabled, model }, question), question.expected_count));
+  assert.equal((await gateway.accounts('modeltrace-fixture', false)).find(account => account.accountId === disabled.accountId).enabled, false);
   assert.equal(await gateway.update(disabled, true), true);
   async function mobile(input) {
     const response = await fetch(page + '/v1/mobile', { method: 'POST', headers: {
@@ -104,7 +109,17 @@ try {
   assert.equal(detail.run?.status, 'completed');
   assert.equal(detail.rows.length, 2);
   assert(detail.rows.every(row => row.evidence?.length >= 1), 'The real plugin worker must verify both accounts and reach scoring');
-  console.log('Verified native plugin scans on two pinned keys and native disable/restore readbacks.');
+  for (const [index, failure] of [400, 503].entries()) {
+    status = failure;
+    await assert.rejects(gateway.probe({ ...accounts[index], model }, question),
+      error => error.probe === true && error.attributed === true && error.httpStatus === failure);
+  }
+  status = 200;
+  const timedGateway = createGateway({ url: gatewayUrl, adminKey, secret: 'synthetic-trace-session', probeTimeout: 250 });
+  delay = 700;
+  await assert.rejects(timedGateway.probe({ ...accounts[0], model }, question),
+    error => error.code === 'timeout' && error.probe === true && error.attributed === true);
+  console.log('Verified native scans, attributed 4XX/5XX and deadline, and disable/probe/restore readbacks.');
 } finally {
   upstream.stop(true);
   if (serving) { serving.kill(); await serving.exited; }

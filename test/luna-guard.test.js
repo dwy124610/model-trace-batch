@@ -13,11 +13,11 @@ function setup() {
   let time = Date.parse('2026-12-09T09:20:00+08:00'), round = [], failure, denied = false;
   const dir = mkdtempSync(join(tmpdir(),'luna-inspection-'));
   const a = {accountId:'a'.repeat(43),provider:'codex',kind:'account',pin:'codex/a',label:'A',enabled:true,models:['codex/'+sol]};
-  const writes = [], samples = [];
+  const writes = [], samples = [], extra = [];
   let store, scanner;
-  const gateway = {canManage:true, accounts:async()=>[{...a}, ...(spare ? [{...a,accountId:'z'.repeat(43),pin:'codex/z',enabled:true,models:[]}] : [])], async probe(target,question) {
-    expect(target.pin).toBe(a.pin); samples.push(a.enabled);
-    if(failure) throw new ProbeError(failure);
+  const gateway = {canManage:true, accounts:async()=>[{...a}, ...extra, ...(spare ? [{...a,accountId:'z'.repeat(43),pin:'codex/z',enabled:true,models:[]}] : [])], async probe(target,question) {
+    samples.push(target.enabled);
+    if(failure) throw failure instanceof ProbeError ? failure : new ProbeError(failure);
     return Array.from({length:question.expected_count},(_,i)=>i%355+1).join(',');
   },async update(account,on) {
     writes.push(on);
@@ -32,11 +32,85 @@ function setup() {
   const event=(id)=>({id:id.repeat(43),accountPin:'m'.repeat(43),model:'codex/some-business-model',nativePin:a.pin,
     at:new Date(time).toISOString(),statusCode:529});
   const post=(...events)=>scanner.dispatch({op:'guardIncidents',events});
-  return {a,gateway,samples,writes,event,post, get store(){return store},get scanner(){return scanner},
+  return {a,gateway,samples,writes,extra,event,post, get store(){return store},get scanner(){return scanner},
     boot:()=>{store.close();open()}, enable:()=>scanner.dispatch({op:'guardConfig',enabled:true},undefined,true),
     next:async()=>{scanner.tick();await scanner.idle()}, advance:ms=>{time+=ms}, scores:(...ev)=>{round=ev},
     failure:v=>{failure=v}, deny:v=>{denied=v;spare=!v}, close:()=>{store.close();rmSync(dir,{recursive:true,force:true})}};
 }
+
+test('a disabled-only batch persists its results and restores only the guard-owned account', async () => {
+  const c = setup();
+  try {
+    await c.enable();
+    await c.post(c.event('a'));
+    c.scores(result(luna), result(luna));
+    await c.next();
+    const extra = (id, enabled, overrides) => ({ ...c.a, accountId:id.repeat(43), pin:'codex/'+id, enabled, ...overrides });
+    c.extra.push(extra('b', false), extra('c', true), extra('d', false, { models:['codex/'+luna] }), extra('e', false, { kind:'key' }));
+    await expect(c.scanner.dispatch({ op:'start', mode:'disabled' }, 'codex')).rejects.toMatchObject({ code:'forbidden' });
+    const {runId} = await c.scanner.dispatch({ op:'start', mode:'disabled' });
+    await c.scanner.idle();
+    c.boot();
+    expect(c.writes).toEqual([false, true]);
+    expect(c.extra[0].enabled).toBe(false);
+    expect(c.samples.slice(-6)).toEqual(Array(6).fill(false));
+    expect(await c.scanner.dispatch({ op:'details', runId })).toMatchObject({
+      run:{mode:'disabled', origin:'manual', total:3, counts:{match:2, unsupported:1}},
+      rows:[{status:'match', recovery:'restored'}, {status:'match', recovery:null}, {status:'unsupported', recovery:null}],
+    });
+    expect((await c.post()).history[0].stage).toBe('restored');
+  } finally { c.close(); }
+});
+
+test('recheck reports an unconfirmed restore and leaves a paused guard stopped', async () => {
+  const c = setup();
+  try {
+    await c.enable();
+    await c.post(c.event('a'));
+    c.scores(result(luna), result(luna));
+    await c.next();
+    const recheck = async () => {
+      const {runId} = await c.scanner.dispatch({ op:'start', mode:'disabled' });
+      await c.scanner.idle();
+      return (await c.scanner.dispatch({ op:'details', runId })).rows[0];
+    };
+    await c.scanner.dispatch({ op:'guardConfig', enabled:false }, undefined, true);
+    expect(await recheck()).toMatchObject({status:'match', recovery:null});
+    expect(c.writes).toEqual([false]);
+    await c.enable();
+    c.deny(true);
+    expect(await recheck()).toMatchObject({status:'match', recovery:'restore_unconfirmed'});
+    expect(c.writes).toEqual([false, true]);
+    expect(c.a.enabled).toBe(false);
+    expect((await c.post()).history[0].stage).toBe('off');
+  } finally { c.close(); }
+});
+
+test.each([
+  ['request_rejected', 400, 'luna_http_400'],
+  ['upstream_error', 503, 'luna_http_503'],
+  ['timeout', undefined, 'luna_timeout'],
+  ['invalid_response', undefined, 'luna_request_error'],
+])('a terminal %s probe is Luna, with automatic stop requiring attributed evidence', async (code, status, reason) => {
+  const c = setup();
+  try {
+    await c.enable();
+    const error = Object.assign(new ProbeError(code, status), {probe:true, attributed:false});
+    c.failure(error);
+    const {runId} = await c.scanner.dispatch({op:'start'});
+    await c.scanner.idle();
+    expect((await c.scanner.dispatch({op:'details', runId})).rows[0]).toMatchObject({status:'failed', reason});
+    await c.post(c.event('a'));
+    await c.next();
+    expect(c.writes).toEqual([]);
+    expect((await c.post()).history[0]).toMatchObject({stage:'inconclusive', detail:expect.stringContaining('Luna 降智')});
+    error.attributed = true;
+    await c.post(c.event('b'));
+    await c.next();
+    expect(c.writes).toEqual([false]);
+    expect((await c.post()).history.at(-1)).toMatchObject({stage:'off', detail:expect.stringContaining('Luna 降智')});
+  } finally { c.close(); }
+});
 
 test('only two trusted Luna rounds quarantine an official login; replay and restart are idempotent; a scheduled credible different model restores it',async()=>{
   const c=setup();try{

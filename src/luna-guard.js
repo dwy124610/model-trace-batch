@@ -5,6 +5,10 @@ const openStages = "('queued','checking','pending_off','off')";
 const luna = id => typeof id === 'string' && /^gpt-[0-9.]+-luna$/.test(id);
 const credible = e => e?.accepted && e.accepted === e.candidate;
 const fingerprint = e => credible(e) ? `${e.accepted} ${Math.round(e.score * 100)}%` : '归属不确定';
+const describeLuna = reason => 'Luna 降智 · ' + (reason === 'luna_timeout' ? '挑战达到 120 秒'
+  : reason.startsWith('luna_http_') ? 'HTTP ' + reason.slice('luna_http_'.length) : '模型请求报错');
+const recovered = ({status, evidence = []}) => ['match','mismatch'].includes(status) && evidence.length > 0 &&
+  evidence.every(e => credible(e) && !luna(e.accepted));
 const explanation = {
   queued: '已排队', checking: '正在定向检测', clear: '检测未确认 Luna', inconclusive: '未取得可执行的指纹结论',
   pending_off: '待停用，仍可能接收请求', off: '已回读确认停用', restored: '已回读确认恢复', released: '自动处置已解除',
@@ -59,9 +63,9 @@ export function createLunaGuard({store, gateway, inspect, selectModel, now}) {
   const update = (c,stage,fields) => journal.update(c.id,stage,now(),fields);
   const accountFor = async c => (await gateway.accounts('codex',true)).find(a => a.pin === c.pin && a.kind === 'account' && a.provider === 'codex');
   const manual = a => store.blocks('codex').some(b => b.accountId === a.accountId) || store.blockPending().some(b => b.accountId === a.accountId);
-  const stillEnabled = () => { if (!enabledAt() || controller?.signal.aborted) throw new ProbeError('cancelled'); };
-  async function write(c,account,on) {
-    stillEnabled();
+  const stillEnabled = (signal = controller?.signal) => { if (!enabledAt() || signal?.aborted) throw new ProbeError('cancelled'); };
+  async function write(c,account,on,signal) {
+    stillEnabled(signal);
     if (!gateway.canManage) { update(c,c.stage,{followup:'启停等待本机管理权限',lastTry:now()}); return; }
     if (manual(account)) { update(c,'released',{intent:null,followup:'账号已由手动屏蔽接管'}); return; }
     update(c,c.stage,{intent:on?'restore':'stop',lastTry:now()});
@@ -71,6 +75,7 @@ export function createLunaGuard({store, gateway, inspect, selectModel, now}) {
     try {
       await gateway.update(account,on);
       confirmed();
+      return true;
     } catch (error) {
       const followup = '启停未确认 · ' + (error instanceof ProbeError ? error.code : 'gateway_unavailable');
       if (error instanceof ProbeError && (error.httpStatus >= 400 && error.httpStatus < 500 ||
@@ -84,7 +89,10 @@ export function createLunaGuard({store, gateway, inspect, selectModel, now}) {
       }
       // Only an ambiguous write needs reconciliation after a transport failure or restart.
       const actual = await accountFor(c);
-      if (actual?.enabled === on && !manual(actual)) confirmed();
+      if (actual?.enabled === on && !manual(actual)) {
+        confirmed();
+        return true;
+      }
       else update(c, c.stage, {
         intent: !on && actual?.enabled && error instanceof ProbeError && error.code === 'write_unverified' ? 'refused_stop' : null,
         lastTry: now(), followup,
@@ -105,8 +113,10 @@ export function createLunaGuard({store, gateway, inspect, selectModel, now}) {
       const result = await inspect({...a,model,expected:expectedModel(model)},signal);
       stillEnabled();
       const evidence = result.evidence ?? [];
-      const proof = evidence.map(fingerprint).join(' / ') || result.reason || result.status;
-      if (evidence.length !== 2 || !evidence.every(e => credible(e) && luna(e.accepted))) {
+      const probeAnomaly = result.reason?.startsWith('luna_');
+      const proof = probeAnomaly ? describeLuna(result.reason) : evidence.map(fingerprint).join(' / ') || result.reason || result.status;
+      const lunaConfirmed = evidence.length === 2 && evidence.every(e => credible(e) && luna(e.accepted));
+      if (!(lunaConfirmed || probeAnomaly && result.attributed)) {
         update(c,result.status === 'match' || result.status === 'mismatch' ? 'clear' : 'inconclusive',{proof}); return;
       }
       const fresh = await accountFor(c);
@@ -130,11 +140,11 @@ export function createLunaGuard({store, gateway, inspect, selectModel, now}) {
       const result = await inspect({...a,model:c.probeModel,expected:expectedModel(c.probeModel)},signal);
       stillEnabled();
       const ev = result.evidence ?? [];
-      const clean = ['match','mismatch'].includes(result.status) && ev.length && ev.every(e => credible(e) && !luna(e.accepted));
       const fresh = await accountFor(c);
       stillEnabled();
-      const followup = '定期复测 '+(ev.map(fingerprint).join(' / ') || result.reason || result.status);
-      if (clean && fresh && !manual(fresh)) {
+      const followup = '定期复测 '+(result.reason?.startsWith('luna_') ? describeLuna(result.reason)
+        : ev.map(fingerprint).join(' / ') || result.reason || result.status);
+      if (recovered(result) && fresh && !manual(fresh)) {
         if (!fresh.enabled && c.stage === 'off') {
           update(c,'off',{lastSlot:slot,followup});
           await write(c,fresh,true);
@@ -162,9 +172,28 @@ export function createLunaGuard({store, gateway, inspect, selectModel, now}) {
       if (current) update(current, current.stage, {lastTry:now(),followup:'等待重试 · '+(error instanceof ProbeError ? error.code : 'gateway_unavailable')});
     }).finally(()=>{ task=undefined;controller=undefined; });
   }
+  const isolated = account => journal.open().find(c => c.stage === 'off' && c.pin === account.pin && c.accountId === account.accountId);
   return {
     busy:()=>Boolean(task), idle:()=>task, stop:()=>controller?.abort(),
     enabled:()=>!!enabledAt(), history:()=>journal.history(true), run,
+    recheckModel(account) {
+      const model = isolated(account)?.probeModel;
+      return model && account.models.includes(model) && officialGPT(model) && !luna(expectedModel(model)) ? model : undefined;
+    },
+    async recheck(account, result, signal) {
+      if (!enabledAt() || !gateway.canManage || signal.aborted || !recovered(result)) return;
+      const c = isolated(account);
+      if (!c || manual(account)) return;
+      try {
+        const fresh = await accountFor(c);
+        if (!enabledAt() || signal.aborted || fresh?.enabled !== false || fresh.accountId !== account.accountId ||
+            !fresh.models.includes(account.model) || manual(fresh)) return;
+        update(c,'off',{followup:'手动复检 '+result.evidence.map(fingerprint).join(' / ')});
+        return await write(c,fresh,true,signal) ? 'restored' : 'restore_unconfirmed';
+      } catch {
+        return 'restore_unconfirmed';
+      }
+    },
     configure(enabled) {
       if (typeof enabled !== 'boolean') throw new ProbeError('invalid_request');
       if (enabled && !gateway.canManage) throw new ProbeError('admin_required');

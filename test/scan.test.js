@@ -123,7 +123,7 @@ describe('batch service', () => {
       accounts: async () => [exhausted, available],
       async probe(target, question) {
         attempts.push(target.accountId);
-        if (target.accountId === exhausted.accountId) throw new ProbeError('rate_limited', 429, 120_000);
+        if (target.accountId === exhausted.accountId) throw Object.assign(new ProbeError('rate_limited', 429, 120_000), { probe: true });
         await Bun.sleep(2);
         return output(question);
       },
@@ -133,7 +133,7 @@ describe('batch service', () => {
       await scanner.idle();
       const { rows } = await scanner.dispatch({ op: 'details', runId });
       expect(rows.map(row => [row.status, row.reason])).toEqual([
-        ['failed', 'rate_limited'], ['failed', 'rate_limited'], ['match', null],
+        ['failed', 'luna_http_429'], ['failed', 'luna_http_429'], ['match', null],
       ]);
       expect(attempts.filter(id => id === exhausted.accountId)).toHaveLength(1);
       expect(attempts.filter(id => id === available.accountId)).toHaveLength(3);
