@@ -7,7 +7,7 @@ const reasons = { rate_limited: '供应商限流', forbidden: '权限不足', ti
   outside_library_or_incompatible: '库外或条件不兼容', insufficient_margin_over_rival: '近似候选难区分',
   below_absolute_probability_floor: '相似度不足', gateway_unavailable: '网关暂不可用', no_targets: '暂无可检测账号' };
 const format = value => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' }).format(value);
-let state, selectedRun = '', cursor = 0, shown = [], busy = false, revision = 0, loadedRun = null;
+let state, selectedRun = '', cursor = 0, shown = [], busy = false, revision = 0, loadedRun = null, fixedSol = false;
 const selected = new Set();
 const notice = text => { el('notice').textContent = text; };
 const scope = () => ({ provider: el('provider').value || undefined, model: el('model').value || undefined });
@@ -34,7 +34,8 @@ async function preview(refreshModels = true) {
   const data = await send('preview', { provider, model: refreshModels ? undefined : model });
   if (generation !== revision) return;
   if (!provider) options(el('provider'), data.providers, '全部供应商');
-  if (refreshModels) options(el('model'), data.models, '全部模型');
+  if (refreshModels) options(el('model'), fixedSol ? [] : data.models, fixedSol ? 'GPT-6.1-Sol' : '全部模型');
+  el('model').disabled = fixedSol;
   if (refreshModels && el('model').value) return preview(false);
   el('estimate').textContent = `${data.accounts} 个账号 · ${data.supported}/${data.total} 个组合有参考指纹 · 首测 ${data.supported * 3} 条请求，异常可能追加复测`;
   el('start').disabled = !data.supported || Boolean(state?.active);
@@ -78,7 +79,7 @@ function draw() {
     cell(row, evidence?.candidate ?? '—', evidence ? `评分 ${(evidence.score * 100).toFixed(1)}%` : undefined);
     cell(row, entry.blocked ? '已屏蔽' : labels[entry.status], reasons[entry.reason]);
     const actions = row.insertCell();
-    if (entry.expected && entry.status !== 'pending' && !state?.active) {
+    if (entry.expected && (!fixedSol || entry.expected === 'gpt-6.1-sol') && entry.status !== 'pending' && !state?.active) {
       const action = document.createElement('button'); action.textContent = '复测';
       action.onclick = () => safe(() => start({ provider: entry.provider, model: entry.model, accountId: entry.accountId }));
       actions.append(action);
@@ -148,6 +149,22 @@ el('history').onchange = () => { selectedRun = el('history').value; selected.cle
 el('status').onchange = () => { selected.clear(); safe(() => details()); };
 el('more').onclick = () => safe(() => details(true));
 el('schedule').onchange = () => safe(async () => { await send('schedule', { enabled: el('schedule').checked }); await refresh(); });
+el('fixedSol').onchange = () => safe(async () => {
+  const control = el('fixedSol');
+  if (busy) { control.checked = fixedSol; return; }
+  busy = true;
+  control.disabled = true;
+  try {
+    ({ fixedSol } = await send('modelScope', { fixedSol: control.checked }));
+    el('model').value = '';
+    await preview();
+    draw();
+  } finally {
+    control.checked = fixedSol;
+    control.disabled = false;
+    busy = false;
+  }
+});
 el('share').onchange = () => safe(async () => { await send('share', { enabled: el('share').checked }); await refresh(); });
 el('all').onchange = () => {
   for (const row of shown) if (row.status === 'mismatch' && !row.blocked) {
@@ -165,5 +182,11 @@ el('block').onclick = () => safe(async () => {
     await refresh(); await details(); await preview();
   } finally { busy = false; updateActions(); }
 });
-safe(async () => { await refresh(); await preview(); });
+safe(async () => {
+  ({ fixedSol } = await send('modelScope'));
+  el('fixedSol').checked = fixedSol;
+  el('fixedSol').disabled = false;
+  await refresh();
+  await preview();
+});
 setInterval(() => { if (!document.hidden && !busy) safe(refresh); }, 3000);

@@ -43,6 +43,42 @@ test('route proof requires the requested model, completed single try and pinned 
 });
 
 describe('batch service', () => {
+  test('the saved GPT-6.1-Sol scope constrains manual and scheduled batches', async () => {
+    const store = createStore(':memory:');
+    let now = Date.parse('2026-12-09T07:00:00+08:00');
+    const accounts = [
+      managed('codex', 'a', ['codex/gpt-6.1-sol', 'codex/gpt-6.2-sol'], 'account'),
+      managed('codex', 'b', ['codex/gpt-6.2-sol'], 'account'),
+      managed('other', 'c', ['other/gpt-6.1-sol']),
+    ];
+    const probed = [];
+    const config = { store, now: () => now, scorer: () => accepted('gpt-6.1-sol'), gateway: {
+      accounts: async provider => accounts.filter(account => !provider || account.provider === provider),
+      async probe(target, question) { probed.push(target.model); return output(question); },
+    } };
+    try {
+      const initial = createScanner(config);
+      expect((await initial.dispatch({ op: 'preview' })).total).toBe(4);
+      await expect(initial.dispatch({ op: 'modelScope', fixedSol: true }, 'codex')).rejects.toMatchObject({ code: 'forbidden' });
+      expect(await initial.dispatch({ op: 'modelScope', fixedSol: true })).toEqual({ fixedSol: true });
+      const scanner = createScanner(config);
+      expect(await scanner.dispatch({ op: 'modelScope' })).toEqual({ fixedSol: true });
+      expect((await scanner.dispatch({ op: 'preview' })).models).toEqual(['codex/gpt-6.1-sol', 'other/gpt-6.1-sol']);
+      expect((await scanner.dispatch({ op: 'preview', model: 'codex/gpt-6.2-sol' })).total).toBe(0);
+      const { runId } = await scanner.dispatch({ op: 'start', provider: 'codex' });
+      await scanner.idle();
+      expect((await scanner.dispatch({ op: 'details', runId })).run.total).toBe(1);
+      await scanner.dispatch({ op: 'schedule', enabled: true });
+      now = Date.parse('2026-12-09T08:00:00+08:00');
+      scanner.tick();
+      await scanner.idle();
+      expect((await scanner.dispatch({ op: 'scheduledResult' })).counts.match).toBe(1);
+      expect(probed).toEqual(Array(6).fill('codex/gpt-6.1-sol'));
+      await scanner.dispatch({ op: 'modelScope', fixedSol: false });
+      expect((await scanner.dispatch({ op: 'preview' })).total).toBe(4);
+    } finally { store.close(); }
+  });
+
   test('one exhausted subscription leaves the rest of its provider testable', async () => {
     const store = createStore(':memory:');
     const exhausted = managed('codex', 'a', ['codex/gpt-6-luna', 'codex/gpt-6-sol'], 'account');

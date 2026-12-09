@@ -10,6 +10,8 @@ const opaqueId = /^[a-z0-9_-]{43}$/i;
 const jobId = /^[a-f0-9-]{36}$/i;
 const scheduleKey = 'officialGPT';
 const shareKey = 'shareSummary';
+const fixedSolKey = 'fixedSol';
+const solModel = 'gpt-6.1-sol';
 
 export function currentSlot(now) {
   const parts = time => Object.fromEntries(clock.formatToParts(time).map(({ type, value }) => [type, value]));
@@ -62,14 +64,17 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
   store.repair(now());
 
   async function targets({ provider, model, accountId, scheduled }) {
+    const fixedSol = store.get(fixedSolKey) === true;
     const accounts = await gateway.accounts(scheduled ? 'codex' : provider);
     const selected = accounts.filter(a => (!scheduled || a.kind === 'account' && a.provider === 'codex') &&
       (accountId ? a.accountId === accountId : a.enabled));
     return selected.flatMap(account => {
-      const models = account.models.filter(ref => (!model || ref === model) && (!scheduled || /\/gpt-/i.test(ref)));
-      return models.length ? models.map(ref => ({
+      const models = account.models.filter(ref => (!model || ref === model) &&
+        (!scheduled || /\/gpt-/i.test(ref)) && (!fixedSol || expectedModel(ref) === solModel));
+      if (!models.length && !model && !fixedSol) return [{ ...account, model: '', expected: null }];
+      return models.map(ref => ({
         ...account, model: ref, expected: scheduled && !officialGPT(ref) ? null : expectedModel(ref),
-      })) : model ? [] : [{ ...account, model: '', expected: null }];
+      }));
     });
   }
 
@@ -240,6 +245,13 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     }
     if (op === 'start') return start(scope);
     if (providerLimit) throw new ProbeError('forbidden');
+    if (op === 'modelScope') {
+      if (input.fixedSol !== undefined) {
+        if (typeof input.fixedSol !== 'boolean') throw new ProbeError('invalid_request');
+        store.set(fixedSolKey, input.fixedSol);
+      }
+      return { fixedSol: store.get(fixedSolKey) === true };
+    }
     if (op === 'cancel' && active && active.id === runId) { active.controller.abort(); return { stopped: true }; }
     if (op === 'schedule' && typeof input.enabled === 'boolean') {
       if (input.enabled && store.get(scheduleKey) === null) store.set(scheduleKey, now());
