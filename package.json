@@ -1,7 +1,7 @@
 {
   "name": "magpie-plugin-model-trace-batch",
   "version": "0.1.0",
-  "description": "Batch fingerprint checks for the accounts and models in your local Magpie gateway.",
+  "description": "Batch fingerprint checks for official ChatGPT subscriptions in your local Magpie gateway.",
   "type": "module",
   "main": "./src/index.js",
   "license": "MIT",
@@ -13,8 +13,8 @@
   },
   "magpie": {
     "page": {
-      "title": "Batch model fingerprints",
-      "titles": { "zh": "模型指纹批检", "zh-TW": "模型指紋批檢" },
+      "title": "gpt 降智指纹批检",
+      "titles": { "zh": "gpt 降智指纹批检", "zh-TW": "gpt 降智指紋批檢" },
       "file": "boot/index.html",
       "service": { "port": 45676, "option": "port" }
     },

@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync } from 'node:fs';
+import { guardJournal } from './luna-guard.js';
 
 export const outcomes = ['pending', 'match', 'mismatch', 'review', 'failed', 'unsupported', 'cancelled', 'interrupted'];
 
@@ -13,12 +14,12 @@ export function createStore(path) {
     CREATE TABLE IF NOT EXISTS runs (
       id TEXT PRIMARY KEY, origin TEXT NOT NULL, slot TEXT UNIQUE, bank TEXT NOT NULL,
       startedAt INTEGER NOT NULL, finishedAt INTEGER, status TEXT NOT NULL,
-      reason TEXT
+      reason TEXT, mode TEXT
     );
     CREATE TABLE IF NOT EXISTS rows (
       id INTEGER PRIMARY KEY AUTOINCREMENT, runId TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
       accountId TEXT NOT NULL, provider TEXT NOT NULL, label TEXT NOT NULL, model TEXT NOT NULL, expected TEXT,
-      status TEXT NOT NULL, reason TEXT, evidence TEXT, UNIQUE(runId, accountId, model)
+      status TEXT NOT NULL, reason TEXT, evidence TEXT, recovery TEXT, UNIQUE(runId, accountId, model)
     );
     CREATE INDEX IF NOT EXISTS rows_run ON rows(runId, id);
     CREATE INDEX IF NOT EXISTS rows_account ON rows(accountId, model, id DESC);
@@ -30,6 +31,8 @@ export function createStore(path) {
   if (!db.query('PRAGMA table_info(blocked)').all().some(column => column.name === 'confirmed')) {
     db.exec('ALTER TABLE blocked ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 1');
   }
+  if (!db.query('PRAGMA table_info(runs)').all().some(column => column.name === 'mode')) db.exec('ALTER TABLE runs ADD COLUMN mode TEXT');
+  if (!db.query('PRAGMA table_info(rows)').all().some(column => column.name === 'recovery')) db.exec('ALTER TABLE rows ADD COLUMN recovery TEXT');
   const get = (sql, ...args) => db.query(sql).get(...args);
   const all = (sql, ...args) => db.query(sql).all(...args);
   const run = (sql, ...args) => db.query(sql).run(...args);
@@ -49,6 +52,7 @@ export function createStore(path) {
   const finishedScheduled = () => get("SELECT * FROM runs WHERE origin = 'scheduled' AND status != 'running' ORDER BY startedAt DESC LIMIT 1");
 
   return {
+    guard: guardJournal(db),
     close: () => db.close(),
     get(key) { const value = get('SELECT value FROM settings WHERE key = ?', key); return value ? JSON.parse(value.value) : null; },
     set(key, value) { run('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, JSON.stringify(value)); },
@@ -58,10 +62,16 @@ export function createStore(path) {
         run("UPDATE runs SET status = 'interrupted', reason = 'host_restarted', finishedAt = ? WHERE status = 'running'", now);
       })();
     },
-    hasSlot: slot => Boolean(get('SELECT id FROM runs WHERE slot = ?', slot)),
+    lastSlot() {
+      const saved = get("SELECT value FROM settings WHERE key = 'lastScheduledSlot'");
+      return saved ? JSON.parse(saved.value) : get('SELECT MAX(slot) AS value FROM runs').value;
+    },
     create(value) {
-      run("INSERT INTO runs (id, origin, slot, bank, startedAt, status) VALUES (?, ?, ?, ?, ?, 'running')",
-        value.id, value.origin, value.slot, value.bank, value.startedAt);
+      db.transaction(() => {
+        run("INSERT INTO runs (id, origin, slot, bank, startedAt, status, mode) VALUES (?, ?, ?, ?, ?, 'running', ?)",
+          value.id, value.origin, value.slot, value.bank, value.startedAt, value.mode ?? null);
+        if (value.slot) run("INSERT INTO settings VALUES ('lastScheduledSlot', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(value.slot));
+      })();
     },
     addRows(id, targets) {
       const insert = db.query('INSERT INTO rows (runId, accountId, provider, label, model, expected, status, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id');
@@ -69,8 +79,8 @@ export function createStore(path) {
         t.expected ? 'pending' : 'unsupported', t.expected ? null : 'not_in_bank').id))();
     },
     record(id, result) {
-      run("UPDATE rows SET status = ?, reason = ?, evidence = ? WHERE id = ? AND status = 'pending'", result.status,
-        result.reason ?? null, result.evidence ? JSON.stringify(result.evidence) : null, id);
+      run("UPDATE rows SET status = ?, reason = ?, evidence = ?, recovery = ? WHERE id = ? AND status = 'pending'", result.status,
+        result.reason ?? null, result.evidence ? JSON.stringify(result.evidence) : null, result.recovery ?? null, id);
     },
     finish(id, status, reason, now) {
       db.transaction(() => {
@@ -81,10 +91,11 @@ export function createStore(path) {
       })();
     },
     history(provider) {
-      const list = provider ? all('SELECT * FROM runs WHERE id IN (SELECT runId FROM rows WHERE provider = ?) ORDER BY startedAt DESC LIMIT 15', provider)
-        : all('SELECT * FROM runs ORDER BY startedAt DESC LIMIT 15');
+      const list = provider ? all('SELECT * FROM runs WHERE id IN (SELECT runId FROM rows WHERE provider = ?) ORDER BY startedAt DESC, rowid DESC LIMIT 10', provider)
+        : all('SELECT * FROM runs ORDER BY startedAt DESC, rowid DESC LIMIT 10');
       return list.map(value => summary(value, provider));
     },
+    progress: id => all("SELECT provider, COUNT(*) AS total, SUM(status != 'pending') AS completed FROM rows WHERE runId = ? GROUP BY provider ORDER BY provider", id),
     details(id, after, provider, status) {
       const [restriction, args] = filter(provider);
       return {
@@ -93,9 +104,10 @@ export function createStore(path) {
           id, after, ...args, ...(status ? [status] : [])).map(stored),
       };
     },
-    actionable(id, rowId, provider) {
+    actionable(id, rowId, provider, status = 'mismatch') {
       const found = get('SELECT rows.*, runs.bank, runs.status AS runStatus FROM rows JOIN runs ON runs.id = rows.runId WHERE rows.id = ? AND rows.runId = ?', rowId, id);
-      if (!found || found.status !== 'mismatch' || (provider && found.provider !== provider) || found.runStatus === 'running' ||
+      if (!found || found.status !== status || (provider && found.provider !== provider) || found.runStatus === 'running') return null;
+      if (status === 'mismatch' &&
           get('SELECT id FROM rows WHERE accountId = ? AND model = ? ORDER BY id DESC LIMIT 1', found.accountId, found.model)?.id !== rowId) return null;
       return found;
     },
@@ -111,11 +123,5 @@ export function createStore(path) {
     confirmBlock(accountId) { run('UPDATE blocked SET confirmed = 1 WHERE accountId = ?', accountId); },
     unblock(accountId) { run('DELETE FROM blocked WHERE accountId = ?', accountId); },
     latestScheduled: () => summary(finishedScheduled()),
-    publicSummary() {
-      const latest = finishedScheduled();
-      if (!latest) return { available: true, at: null, total: 0, anomalies: 0 };
-      const result = summary(latest);
-      return { available: true, at: result.finishedAt, total: result.total, anomalies: result.counts.mismatch };
-    },
   };
 }

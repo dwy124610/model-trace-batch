@@ -1,87 +1,287 @@
 const el = id => document.getElementById(id);
 const key = document.querySelector('meta[name="modeltrace-page"]').content;
-const labels = { pending: '检测中', match: '与参考一致', mismatch: '建议屏蔽', review: '待复核',
-  failed: '检测失败', unsupported: '未收录', interrupted: '中断', cancelled: '已停止', completed: '已完成', running: '进行中' };
-const reasons = { rate_limited: '供应商限流', forbidden: '权限不足', timeout: '请求超时', route_unverified: '未确认命中目标',
+const labels = { pending: '排队中', running: '检测中', match: '与参考一致', mismatch: '建议屏蔽', review: '待复核',
+  failed: '检测失败', unsupported: '未收录', interrupted: '中断', cancelled: '已停止', completed: '已完成', blocked: '已屏蔽' };
+const reasons = { rate_limited: '账号限流', forbidden: '权限不足', timeout: '请求超时', route_unverified: '未确认命中目标',
   admin_required: '本机尚未配置管理网关键', invalid_sample: '有效数字样本不足', repeat_unconfirmed: '复测未确认差异',
   outside_library_or_incompatible: '库外或条件不兼容', insufficient_margin_over_rival: '近似候选难区分',
-  below_absolute_probability_floor: '相似度不足', gateway_unavailable: '网关暂不可用', no_targets: '暂无可检测账号' };
-const format = value => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' }).format(value);
-let state, selectedRun = '', cursor = 0, shown = [], busy = false, revision = 0, loadedRun = null, fixedSol = false;
+  below_absolute_probability_floor: '相似度不足', gateway_unavailable: '网关暂不可用', no_targets: '暂无可检测账号',
+  invalid_cron: '请填写有效的五字段 Cron 表达式，例如 0 8,12,18 * * *。',
+  invalid_inspection_models: '开启自动巡检时，请选择至少一个有参考指纹的 GPT 模型，或选择全部模型。',
+  run_busy: '当前有检测或账号操作正在进行，请稍后再试。', invalid_selection: '检测范围无效，请重新选择。',
+  host_restarted: 'Magpie 已重启', cancelled: '手动停止' };
+const lunaReason = reason => reason === 'luna_timeout' ? '请求达到 120 秒'
+  : reason === 'luna_request_error' ? '模型请求报错' : reason?.startsWith('luna_http_') ? 'HTTP ' + reason.slice(10) : '';
+const format = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
+const chosen = new Set();
 const selected = new Set();
-const notice = text => { el('notice').textContent = text; };
-const scope = () => ({ provider: el('provider').value || undefined, model: el('model').value || undefined });
+let state, savedInspection, selectedRun = '', shownRun, shown = [], runningRows = new Set();
+let modelOptions = [], supported = 0, pages = 1;
+const accountsPerPage = 25;
+let accountOptions = [], selectedAccounts = null, accountStatus = 'all', accountPage = 1, accountsLoaded = false;
+let busy = false, loadingMore = false, polling = false, stopping = '';
+let previewRevision = 0, stateRevision = 0, detailsRevision = 0;
+let detailsError = '';
+
+function notice(text) {
+  el('notice').textContent = text;
+  el('notice').hidden = !text;
+}
 
 async function send(op, params) {
   const response = await fetch('v1/page', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ModelTrace-Page': key },
     body: JSON.stringify({ op, ...params }), signal: AbortSignal.timeout(45_000) });
   const data = await response.json();
+  if (response.status === 403 && data.error === 'page_expired') {
+    notice('插件服务已重启，正在重新连接页面。恢复后请重新开始检测。');
+    location.reload();
+    throw new Error('页面连接已更新，请重新开始检测。');
+  }
   if (!response.ok) throw new Error(reasons[data.error] || '操作未完成，请检查 Magpie 连接与权限。');
   return data;
 }
+
 const safe = action => void action().catch(error => notice(error.message));
+const modelSelection = () => [...chosen].sort();
+const accountSelection = () => selectedAccounts === null ? null : [...selectedAccounts].sort();
+const cronInput = () => el('cron').value.trim().replace(/\s+/g, ' ');
+const scope = () => ({ models: modelSelection(), accountIds: accountSelection() });
 
-function options(select, values, initial) {
+const isAccountSelected = id => selectedAccounts === null || selectedAccounts.has(id);
+
+function matchingAccounts() {
+  const keyword = el('accountQuery').value.trim().toLowerCase();
+  return accountOptions.filter(account => (accountStatus === 'all' || account.enabled === (accountStatus === 'enabled')) &&
+    account.label.toLowerCase().includes(keyword));
+}
+
+function drawAccounts() {
+  const matches = matchingAccounts();
+  const pageCount = Math.max(1, Math.ceil(matches.length / accountsPerPage));
+  accountPage = Math.max(1, Math.min(accountPage, pageCount));
+  const offset = (accountPage - 1) * accountsPerPage;
+  const visible = matches.slice(offset, offset + accountsPerPage);
+  const list = el('accountOptions');
+  if (list.children.length !== visible.length || visible.some((account, index) =>
+    list.children[index].dataset.id !== account.id || list.children[index].dataset.enabled !== String(account.enabled) ||
+    list.children[index].title !== account.label)) {
+    const focused = list.contains(document.activeElement) ? document.activeElement.value : null;
+    list.replaceChildren(...visible.map(account => {
+      const label = document.createElement('label');
+      label.className = 'account-option';
+      label.dataset.id = account.id;
+      label.dataset.enabled = account.enabled;
+      label.title = account.label;
+      const check = document.createElement('input');
+      check.type = 'checkbox'; check.value = account.id;
+      const text = document.createElement('span');
+      text.className = 'account-name';
+      text.textContent = account.label;
+      const status = document.createElement('span');
+      status.className = 'account-badge';
+      status.textContent = account.enabled ? '已启用' : '未启用';
+      label.append(check, text, status);
+      return label;
+    }));
+    if (focused !== null) [...list.querySelectorAll('input')].find(check => check.value === focused)?.focus({ preventScroll: true });
+  }
+  for (const check of list.querySelectorAll('input')) {
+    check.checked = isAccountSelected(check.value);
+    check.disabled = busy;
+    check.parentElement.toggleAttribute('data-selected', check.checked);
+  }
+  const count = accountOptions.filter(account => isAccountSelected(account.id)).length;
+  const matchedCount = matches.filter(account => isAccountSelected(account.id)).length;
+  const all = el('allAccounts');
+  all.checked = matches.length > 0 && matchedCount === matches.length;
+  all.indeterminate = matchedCount > 0 && !all.checked;
+  all.disabled = !matches.length || busy;
+  el('clearAccountSelection').disabled = !accountsLoaded || (selectedAccounts === null ? !accountOptions.length : !selectedAccounts.size) || busy;
+  el('accountCount').textContent = accountsLoaded ? `已选 ${count} / ${accountOptions.length}` : '正在读取…';
+  const hasKeyword = el('accountQuery').value.length > 0;
+  el('clearAccountQuery').hidden = !hasKeyword;
+  el('resetAccountFilters').disabled = accountStatus === 'all' && !hasKeyword;
+  for (const button of el('accountStatus').children) button.setAttribute('aria-pressed', String(button.value === accountStatus));
+  el('accountEmpty').hidden = !accountsLoaded || matches.length > 0;
+  el('accountEmpty').textContent = accountOptions.length ? '没有匹配的账号，请调整筛选条件。' : '暂无可检测账号。';
+  const range = visible.length ? ` · 当前显示 ${offset + 1}–${offset + visible.length}` : '';
+  const matchText = accountsLoaded ? `匹配 ${matches.length} 个${range}` : '';
+  if (el('accountMatches').textContent !== matchText) el('accountMatches').textContent = matchText;
+  el('accountPage').textContent = `${accountPage} / ${pageCount}`;
+  el('previousAccounts').disabled = accountPage === 1;
+  el('nextAccounts').disabled = accountPage === pageCount;
+}
+
+function options(select, items) {
+  if (select.options.length === items.length && items.every(([value, label], index) =>
+    select.options[index].value === value && select.options[index].text === label)) return;
   const value = select.value;
-  select.replaceChildren(new Option(initial, ''), ...values.map(v => new Option(v.name ?? v, v.id ?? v)));
-  if ([...select.options].some(option => option.value === value)) select.value = value;
+  select.replaceChildren(...items.map(([id, label]) => new Option(label, id)));
+  if (items.some(([id]) => id === value)) select.value = value;
 }
 
-async function preview(refreshModels = true) {
-  const generation = ++revision;
-  const { provider, model } = scope();
-  el('start').disabled = true;
-  const data = await send('preview', { provider, model: refreshModels ? undefined : model });
-  if (generation !== revision) return;
-  if (!provider) options(el('provider'), data.providers, '全部供应商');
-  if (refreshModels) options(el('model'), fixedSol ? [] : data.models, fixedSol ? 'GPT-6.1-Sol' : '全部模型');
-  el('model').disabled = fixedSol;
-  if (refreshModels && el('model').value) return preview(false);
-  el('estimate').textContent = `${data.accounts} 个账号 · ${data.supported}/${data.total} 个组合有参考指纹 · 首测 ${data.supported * 3} 条请求，异常可能追加复测`;
-  el('start').disabled = !data.supported || Boolean(state?.active);
+function drawModelPicker() {
+  const values = modelSelection();
+  const menu = el('modelOptions');
+  const items = ['', ...new Set([...modelOptions, ...values])];
+  el('modelValue').textContent = values.length > 1 ? `${values[0]} +${values.length - 1}` : values[0] ?? '全部模型';
+  el('model').title = values.join('、');
+  if (menu.children.length !== items.length || items.some((value, index) => menu.children[index].value !== value)) {
+    const focus = menu.contains(document.activeElement) ? document.activeElement.value : null;
+    menu.replaceChildren(...items.map(value => {
+      const button = document.createElement('button');
+      button.type = 'button'; button.value = value; button.textContent = value || '全部模型';
+      return button;
+    }));
+    if (focus !== null) [...menu.children].find(item => item.value === focus)?.focus();
+  }
+  for (const item of menu.children) item.setAttribute('aria-pressed', item.value ? chosen.has(item.value) : !chosen.size);
 }
+
+function openModelPicker(open, focus = false) {
+  const menu = el('modelOptions');
+  menu.hidden = !open;
+  el('model').setAttribute('aria-expanded', String(open));
+  if (open && focus) (menu.querySelector('[aria-pressed="true"]') ?? menu.firstElementChild)?.focus();
+}
+
+function connection(available) {
+  const badge = el('connection');
+  badge.hidden = false;
+  badge.dataset.status = available ? 'connected' : 'unavailable';
+  badge.textContent = available ? '本机已连接' : '网关暂不可用';
+}
+
+async function preview() {
+  const revision = ++previewRevision;
+  supported = 0;
+  updateActions();
+  try {
+    const data = await send('preview', scope());
+    if (revision !== previewRevision) return;
+    modelOptions = data.modelOptions;
+    accountOptions = data.accountOptions;
+    accountsLoaded = true;
+    drawAccounts();
+    el('model').disabled = false;
+    supported = data.supported;
+    el('estimate').textContent = `${data.accounts} 个账号 · ${data.supported}/${data.total} 个组合有参考指纹 · 首测 ${data.supported * 3} 条请求`;
+    connection(true);
+    drawModelPicker();
+  } catch (error) {
+    if (revision !== previewRevision) return;
+    connection(false);
+    el('estimate').textContent = '暂时无法读取可检测范围。';
+    throw error;
+  } finally {
+    if (revision === previewRevision) updateActions();
+  }
+}
+
+const chatGPT = row => row.provider === 'codex' && row.expected?.startsWith('gpt-');
+const canReview = row => shownRun?.mode !== 'disabled' && chatGPT(row) && shownRun?.status !== 'running' && row.status === 'review' && row.expected;
+const canBlock = row => shownRun?.mode !== 'disabled' && chatGPT(row) && shownRun?.status !== 'running' && row.status === 'mismatch' && !row.blocked && state?.manage;
 
 function updateActions() {
-  el('block').disabled = !state?.manage || selected.size === 0 || busy;
-  el('block').textContent = selected.size ? `屏蔽选中账号（${new Set(shown.filter(row => selected.has(row.id)).map(row => row.accountId)).size}）` : '屏蔽选中账号';
-  const eligible = shown.filter(row => row.status === 'mismatch' && !row.blocked);
-  el('all').checked = Boolean(eligible.length && eligible.every(row => selected.has(row.id)));
-  el('all').disabled = !eligible.length || !state?.manage;
+  const active = state?.active;
+  const eligible = shown.filter(row => canReview(row) || canBlock(row));
+  const checked = eligible.filter(row => selected.has(row.id));
+  const reviews = checked.filter(canReview);
+  const blocks = checked.filter(canBlock);
+  const accounts = new Set(blocks.map(row => row.accountId)).size;
+  const all = el('all');
+  all.checked = Boolean(eligible.length && checked.length === eligible.length);
+  all.indeterminate = checked.length > 0 && !all.checked;
+  all.disabled = !eligible.length || busy;
+  el('start').disabled = !supported || Boolean(active) || busy;
+  el('recheck').disabled = !state?.disabledRecheck || Boolean(active) || busy;
+  el('lunaGuard').disabled = !state?.manage || busy;
+  el('cancel').disabled = !active || busy || stopping === active;
+  el('cancel').textContent = active && stopping === active ? '正在停止…' : '停止检测';
+  el('rerun').disabled = !reviews.length || Boolean(active) || busy || reviews.length > 500;
+  el('rerun').textContent = reviews.length ? `二次校验（${reviews.length}）` : '二次校验';
+  el('block').disabled = !blocks.length || busy || blocks.length > 500;
+  el('block').textContent = accounts ? `屏蔽选中账号（${accounts}）` : '屏蔽选中账号';
+  const dirty = savedInspection && (cronInput() !== savedInspection.cron ||
+    modelSelection().join('\n') !== [...savedInspection.models].sort().join('\n') ||
+    JSON.stringify(accountSelection()) !== JSON.stringify(savedInspection.accountIds === null ? null : [...savedInspection.accountIds].sort()));
+  el('saveInspection').disabled = !dirty || busy;
+  const count = el('selectedCount');
+  const selections = [reviews.length && `已选 ${reviews.length} 项待复核`, accounts && `已选 ${accounts} 个建议屏蔽账号`,
+    (reviews.length > 500 || blocks.length > 500) && '每次最多操作 500 项'].filter(Boolean);
+  count.textContent = selections.join(' · ');
+  count.hidden = !selections.length;
+  for (const button of el('rows').querySelectorAll('.row-action button')) button.disabled = Boolean(active) || busy;
+  drawAccounts();
 }
 
-function cell(row, value, sub) {
+function appendDetail(element, text) {
+  if (!text) return;
+  const detail = document.createElement('span');
+  detail.className = 'sub'; detail.textContent = text;
+  element.append(detail);
+}
+
+function cell(row, value, detail, className = 'wide') {
   const column = row.insertCell();
-  column.className = 'wide';
-  column.textContent = value;
-  if (sub) {
-    const detail = document.createElement('span');
-    detail.className = 'sub'; detail.textContent = sub; column.append(detail);
-  }
+  column.className = className; column.textContent = value;
+  appendDetail(column, detail);
   return column;
 }
 
 function draw() {
   const body = el('rows');
   body.replaceChildren();
+  if (!shown.length) {
+    const empty = body.insertRow().insertCell();
+    empty.colSpan = 6; empty.className = 'empty';
+    empty.textContent = !selectedRun ? '暂无检测批次' : detailsError ? `检测结果读取失败：${detailsError}`
+      : shownRun ? '没有符合条件的结果' : '正在读取检测结果…';
+  }
   for (const entry of shown) {
     const row = body.insertRow();
     const select = row.insertCell();
-    if (entry.status === 'mismatch' && !entry.blocked && state?.manage) {
+    if (canBlock(entry) || canReview(entry)) {
       const check = document.createElement('input');
       check.type = 'checkbox'; check.checked = selected.has(entry.id);
       check.setAttribute('aria-label', `选择 ${entry.provider} ${entry.label} ${entry.model}`);
-      check.onchange = () => { if (check.checked) selected.add(entry.id); else selected.delete(entry.id); updateActions(); };
+      row.toggleAttribute('data-selected', check.checked);
+      check.onchange = () => {
+        if (check.checked) selected.add(entry.id); else selected.delete(entry.id);
+        row.toggleAttribute('data-selected', check.checked);
+        updateActions();
+      };
       select.append(check);
     }
-    cell(row, entry.provider, entry.label);
-    cell(row, entry.model || '—', entry.expected ?? undefined);
+    cell(row, entry.label, entry.provider === 'codex' ? 'ChatGPT 订阅' : entry.provider, 'wide identity');
+    cell(row, entry.expected ?? (entry.model || '—'), entry.model !== entry.expected && entry.model ? entry.model : undefined);
     const evidence = entry.evidence?.at(-1);
     cell(row, evidence?.candidate ?? '—', evidence ? `评分 ${(evidence.score * 100).toFixed(1)}%` : undefined);
-    cell(row, entry.blocked ? '已屏蔽' : labels[entry.status], reasons[entry.reason]);
+    const status = runningRows.has(entry.id) ? 'running' : entry.status;
+    const anomaly = lunaReason(entry.reason);
+    const lunaFingerprint = status === 'mismatch' && entry.evidence?.length === 2 &&
+      entry.evidence.every(item => /^gpt-[\d.]+-luna$/.test(item.accepted ?? ''));
+    const recheck = shownRun?.mode === 'disabled';
+    const result = cell(row, '');
+    const pill = document.createElement('span');
+    pill.className = 'pill';
+    pill.dataset.status = anomaly || lunaFingerprint ? 'failed' : status;
+    pill.textContent = anomaly || lunaFingerprint ? 'Luna 降智' : recheck
+      ? ({ match: '已验证非 Luna', mismatch: '已验证非 Luna', unsupported: '无法复检' }[status] ?? labels[status])
+      : labels[status] ?? '—';
+    result.append(pill);
+    if (entry.recovery === 'restored') appendDetail(result, '已恢复');
+    else if (entry.recovery === 'restore_unconfirmed') appendDetail(result, '恢复未确认');
+    else if (entry.blocked) appendDetail(result, '账号已屏蔽');
+    else if (recheck) appendDetail(result, '复检时未启用');
+    appendDetail(result, anomaly || reasons[entry.reason]);
     const actions = row.insertCell();
-    if (entry.expected && (!fixedSol || entry.expected === 'gpt-6.1-sol') && entry.status !== 'pending' && !state?.active) {
-      const action = document.createElement('button'); action.textContent = '复测';
-      action.onclick = () => safe(() => start({ provider: entry.provider, model: entry.model, accountId: entry.accountId }));
+    actions.className = 'row-action';
+    if (chatGPT(entry) && shownRun?.status !== 'running' && entry.expected) {
+      const action = document.createElement('button');
+      action.type = 'button'; action.textContent = canReview(entry) ? '二次校验' : '复测';
+      action.onclick = canReview(entry) ? () => runReview([entry.id]) :
+        () => runScan({ provider: entry.provider, model: entry.model, accountId: entry.accountId, models: [] });
       actions.append(action);
     }
   }
@@ -89,104 +289,308 @@ function draw() {
 }
 
 async function details(append = false) {
+  const revision = ++detailsRevision;
   const id = selectedRun;
-  if (!id) { shown = []; draw(); return; }
+  if (!id) { el('progress').textContent = ''; draw(); return; }
   const status = el('status').value || undefined;
-  const { run, rows } = await send('details', { runId: id, status, after: append ? cursor : 0 });
-  if (id !== selectedRun || (el('status').value || undefined) !== status || !run) return;
-  shown = append ? [...shown, ...rows] : rows;
-  cursor = rows.at(-1)?.id ?? 0;
-  loadedRun = id;
-  el('more').hidden = rows.length !== 60;
-  el('progress').textContent = `${labels[run.status]} · 已处理 ${run.total - run.counts.pending}/${run.total} · 建议屏蔽 ${run.counts.mismatch} · 待复核 ${run.counts.review} · 失败 ${run.counts.failed} · 未收录 ${run.counts.unsupported}${run.reason ? ' · ' + (reasons[run.reason] ?? '') : ''}`;
+  let cursor = append ? shown.at(-1)?.id ?? 0 : 0;
+  const collected = [];
+  let result, loaded = 0;
+  do {
+    try {
+      result = await send('details', { runId: id, status, after: cursor });
+    } catch (error) {
+      if (revision !== detailsRevision || id !== selectedRun) return;
+      detailsError = error.name === 'TimeoutError' ? '读取超时，请重新选择批次重试。' : error.message;
+      el('progress').textContent = '检测结果读取失败，请重新选择批次重试。';
+      draw();
+      throw new Error(detailsError);
+    }
+    if (revision !== detailsRevision || id !== selectedRun) return;
+    collected.push(...result.rows);
+    cursor = result.rows.at(-1)?.id;
+    loaded++;
+  } while (!append && loaded < pages && result.rows.length === 60);
+  shownRun = result.run;
+  if (detailsError && el('notice').textContent === detailsError) notice('');
+  detailsError = '';
+  shown = append ? [...shown, ...collected] : collected;
+  runningRows = new Set(result.runningRowIds);
+  if (append && collected.length) pages++;
+  el('more').hidden = result.rows.length !== 60;
+  if (shownRun) {
+    const { counts, total, reason, mode } = shownRun;
+    const summary = mode === 'disabled' ? [`待复核 ${counts.review}`, `请求异常 ${counts.failed}`, `无法复检 ${counts.unsupported}`]
+      : [`建议屏蔽 ${counts.mismatch}`, `待复核 ${counts.review}`, `失败 ${counts.failed}`, `未收录 ${counts.unsupported}`];
+    const message = mode === 'disabled' && reason === 'no_targets' ? '没有未启用的官方 ChatGPT 订阅账号' : reasons[reason];
+    const text = [labels[shownRun.status], `已处理 ${total - counts.pending}/${total}`, ...summary, message].filter(Boolean).join(' · ');
+    if (el('progress').textContent !== text) el('progress').textContent = text;
+  }
   draw();
 }
 
-async function refresh() {
-  const previous = state;
-  state = await send('state');
-  el('cancel').hidden = !state.active;
-  if (state.active) el('start').disabled = true;
-  else if (previous?.active) safe(preview);
-  el('schedule').checked = state.scheduled;
-  el('share').checked = state.shareSummary;
-  const history = el('history');
-  options(history, state.history.map(run => ({ id: run.id, name: `${format(run.startedAt)} · ${run.origin === 'scheduled' ? '巡检' : '手动'} · ${labels[run.status]}` })), '选择批次');
-  selectedRun = state.history.some(run => run.id === selectedRun) ? selectedRun : state.history[0]?.id ?? '';
-  history.value = selectedRun;
-  const blocked = el('blocked');
-  blocked.replaceChildren(...state.blocked.map(entry => {
-    const li = document.createElement('li');
-    li.textContent = `${entry.provider} · ${entry.label} · ${format(entry.at)}`;
-    const button = document.createElement('button'); button.textContent = '恢复账号'; button.disabled = !state.manage;
-    button.onclick = () => safe(async () => { const { results } = await send('restore', { accountIds: [entry.accountId] });
-      notice(results[0]?.status === 'restored' ? '账号已恢复。' : '未能确认账号恢复，请检查本机状态。'); await refresh(); await details(); await preview(); });
-    li.append(button);
-    return li;
+function selectRun(id) {
+  if (id === selectedRun) return;
+  selectedRun = id;
+  resetResults();
+}
+
+function resetResults() {
+  selected.clear(); shown = []; shownRun = null; pages = 1;
+  if (detailsError && el('notice').textContent === detailsError) notice('');
+  detailsError = '';
+  el('progress').textContent = '';
+  el('more').hidden = true;
+  draw();
+}
+
+function drawProgress(progress) {
+  el('liveScan').hidden = !progress;
+  if (!progress) return;
+  const { total, completed, running, pending, providers } = progress;
+  const message = total ? `并行检测中 ${running} · 已处理 ${completed}/${total} · 排队 ${pending}` : '正在准备检测…';
+  if (el('liveSummary').textContent !== message) el('liveSummary').textContent = message;
+  const bar = el('liveBar');
+  bar.max = total || 1;
+  if (total) bar.value = completed; else bar.removeAttribute('value');
+  el('lanes').replaceChildren(...providers.map(lane => {
+    const item = document.createElement('li');
+    const line = document.createElement('p');
+    const title = document.createElement('strong'); title.textContent = 'ChatGPT 订阅';
+    const count = document.createElement('span');
+    count.className = 'muted'; count.textContent = `${lane.running} 检测中 · ${lane.completed}/${lane.total}`;
+    line.append(title, count);
+    const laneBar = document.createElement('progress'); laneBar.max = lane.total; laneBar.value = lane.completed;
+    laneBar.setAttribute('aria-label', 'ChatGPT 订阅检测进度');
+    item.append(line, laneBar);
+    return item;
   }));
+}
+
+async function refresh() {
+  const revision = ++stateRevision;
+  const previous = state;
+  const data = await send('state');
+  if (revision !== stateRevision) return;
+  state = data;
+  el('lunaGuard').checked = Boolean(state.guardEnabled);
+  const guardHistory = (state.guardHistory ?? []).slice(-3).reverse()
+    .map(item => `${format.format(Date.parse(item.updatedAt))} · ${item.label} · ${item.detail}`).join(' ｜ ');
+  if (el('guardHistory').textContent !== guardHistory) el('guardHistory').textContent = guardHistory;
+  if (stopping !== state.active) stopping = '';
+  drawProgress(state.progress);
+  const history = el('history');
+  options(history, state.history.length ? state.history.map(run => [run.id,
+    `${format.format(run.startedAt)} · ${run.mode === 'disabled' ? '未启用复检' : run.origin === 'scheduled' ? '巡检' : '手动'} · ${labels[run.status]}`]) : [['', '暂无记录']]);
+  if (previous?.active && !state.active && state.history.some(run => run.id === previous.active && run.mode === 'disabled')) safe(preview);
+  const latest = state.history[0]?.id ?? '';
+  if (!state.history.some(run => run.id === selectedRun) || (previous?.history[0]?.id === selectedRun && latest !== selectedRun)) {
+    selectRun(latest);
+  }
+  history.value = selectedRun;
+  if (JSON.stringify(previous?.blocked) !== JSON.stringify(state.blocked) || previous?.manage !== state.manage) {
+    el('blocked').replaceChildren(...state.blocked.map(entry => {
+      const item = document.createElement('li');
+      const identity = document.createElement('span');
+      identity.textContent = `${entry.provider} · ${entry.label}`;
+      appendDetail(identity, format.format(entry.at));
+      const button = document.createElement('button'); button.type = 'button'; button.textContent = '恢复账号'; button.disabled = !state.manage;
+      button.onclick = () => perform(async () => {
+        const { results } = await send('restore', { accountIds: [entry.accountId] });
+        notice(results[0]?.status === 'restored' ? '账号已恢复。' : '未能确认账号恢复，请检查本机状态。');
+        await preview(); await refresh(); await details();
+      });
+      item.append(identity, button);
+      return item;
+    }));
+  }
   el('restoreSection').hidden = !state.blocked.length;
-  if (loadedRun !== selectedRun || previous?.active && !state.active || state.active === selectedRun) await details();
+  if (!selectedRun || !shownRun || state.active === selectedRun || previous?.active === selectedRun) await details();
   else updateActions();
 }
 
-async function start(filter) {
+function perform(action) {
   if (busy) return;
   busy = true;
-  el('start').disabled = true;
-  try {
-    const result = await send('start', filter);
-    selectedRun = result.runId;
-    el('status').value = '';
-    selected.clear();
-    await refresh();
-  } finally { busy = false; }
+  updateActions();
+  safe(async () => {
+    try { await action(); }
+    finally { busy = false; updateActions(); }
+  });
 }
-el('start').onclick = () => safe(() => start(scope()));
-el('cancel').onclick = () => safe(async () => { await send('cancel', { runId: state.active }); await refresh(); });
-el('provider').onchange = () => { el('model').value = ''; safe(preview); };
-el('model').onchange = () => safe(() => preview(false));
-el('history').onchange = () => { selectedRun = el('history').value; selected.clear(); safe(() => details()); };
-el('status').onchange = () => { selected.clear(); safe(() => details()); };
-el('more').onclick = () => safe(() => details(true));
-el('schedule').onchange = () => safe(async () => { await send('schedule', { enabled: el('schedule').checked }); await refresh(); });
-el('fixedSol').onchange = () => safe(async () => {
-  const control = el('fixedSol');
-  if (busy) { control.checked = fixedSol; return; }
-  busy = true;
-  control.disabled = true;
-  try {
-    ({ fixedSol } = await send('modelScope', { fixedSol: control.checked }));
-    el('model').value = '';
-    await preview();
-    draw();
-  } finally {
-    control.checked = fixedSol;
-    control.disabled = false;
-    busy = false;
+
+async function openRun(id) {
+  el('status').value = '';
+  selectRun(id);
+  await refresh();
+}
+
+function runScan(filter) {
+  perform(async () => {
+    const { runId, reused } = await send('start', filter);
+    notice(reused ? '已有批次正在检测，已打开该批次。' : '');
+    await openRun(runId);
+    if (filter.mode === 'disabled' && !state?.active) await preview();
+  });
+}
+
+function runReview(rowIds) {
+  if (!rowIds.length) return;
+  perform(async () => {
+    const { runId, stale } = await send('rerun', { runId: selectedRun, rowIds });
+    if (!runId) { notice('选中的项目已过期或账号、模型已不可用。'); return; }
+    notice(`已发起 ${rowIds.length - stale.length} 项二次校验。${stale.length ? `另有 ${stale.length} 项已过期或不可用。` : ''}`);
+    await openRun(runId);
+  });
+}
+
+el('model').onclick = () => openModelPicker(el('modelOptions').hidden, true);
+el('model').onkeydown = event => {
+  if (event.key === 'ArrowDown') { event.preventDefault(); openModelPicker(true, true); }
+};
+el('modelPicker').onkeydown = event => {
+  const menu = el('modelOptions');
+  if (menu.hidden) return;
+  if (event.key === 'Escape') {
+    event.preventDefault(); openModelPicker(false); el('model').focus();
+  } else if (menu.contains(event.target) && ['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
+    event.preventDefault();
+    const items = [...menu.children];
+    const index = items.indexOf(event.target);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
+      Math.max(0, Math.min(items.length - 1, index + (event.key === 'ArrowUp' ? -1 : 1)));
+    items[next]?.focus();
   }
+};
+el('modelPicker').onfocusout = event => {
+  if (event.relatedTarget && !el('modelPicker').contains(event.relatedTarget)) openModelPicker(false);
+};
+document.addEventListener('pointerdown', event => {
+  if (!el('modelPicker').contains(event.target)) openModelPicker(false);
 });
-el('share').onchange = () => safe(async () => { await send('share', { enabled: el('share').checked }); await refresh(); });
+el('modelOptions').onclick = event => {
+  const item = event.target.closest('button');
+  if (!item) return;
+  if (!item.value) chosen.clear(); else if (chosen.has(item.value)) chosen.delete(item.value); else chosen.add(item.value);
+  drawModelPicker();
+  safe(preview);
+};
+
+function filterAccounts() {
+  accountPage = 1;
+  drawAccounts();
+}
+
+el('accountStatus').onclick = event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  accountStatus = button.value;
+  filterAccounts();
+};
+el('accountQuery').oninput = filterAccounts;
+el('clearAccountQuery').onclick = () => {
+  el('accountQuery').value = '';
+  filterAccounts();
+  el('accountQuery').focus();
+};
+el('resetAccountFilters').onclick = () => {
+  accountStatus = 'all';
+  el('accountQuery').value = '';
+  filterAccounts();
+  el('accountQuery').focus();
+};
+el('previousAccounts').onclick = () => { accountPage--; drawAccounts(); };
+el('nextAccounts').onclick = () => { accountPage++; drawAccounts(); };
+el('clearAccountSelection').onclick = () => {
+  selectedAccounts = new Set();
+  drawAccounts();
+  safe(preview);
+};
+el('allAccounts').onchange = () => {
+  const checked = el('allAccounts').checked;
+  const matches = matchingAccounts();
+  if (checked && accountStatus === 'all' && !el('accountQuery').value.trim()) {
+    selectedAccounts = null;
+  } else {
+    selectedAccounts ??= new Set(accountOptions.map(account => account.id));
+    for (const { id } of matches) {
+      if (checked) selectedAccounts.add(id); else selectedAccounts.delete(id);
+    }
+  }
+  drawAccounts();
+  safe(preview);
+};
+el('accountOptions').onchange = event => {
+  const check = event.target;
+  if (check.type !== 'checkbox') return;
+  if (selectedAccounts === null) selectedAccounts = new Set(accountOptions.map(account => account.id));
+  if (check.checked) selectedAccounts.add(check.value); else selectedAccounts.delete(check.value);
+  drawAccounts();
+  safe(preview);
+};
+
+el('cron').oninput = updateActions;
+el('cron').onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing) el('saveInspection').click();
+};
+el('saveInspection').onclick = () => {
+  if (el('saveInspection').disabled) return;
+  perform(async () => {
+    const value = el('cron').value;
+    savedInspection = await send('inspection', { cron: cronInput(), models: modelSelection(), accountIds: accountSelection() });
+    if (el('cron').value === value) el('cron').value = savedInspection.cron;
+    notice(savedInspection.cron ? '自动巡检设置已保存。' : '已保存，可手动开始检测。');
+  });
+};
+el('start').onclick = () => runScan(scope());
+el('recheck').onclick = () => runScan({ mode: 'disabled' });
+el('lunaGuard').onchange = () => {
+  const enabled = el('lunaGuard').checked;
+  perform(async () => {
+    try { await send('guardConfig', { enabled }); }
+    finally { await refresh(); }
+  });
+};
+el('cancel').onclick = () => perform(async () => {
+  const runId = state.active;
+  await send('cancel', { runId });
+  stopping = runId;
+  await refresh();
+});
+el('history').onchange = () => { selectRun(el('history').value); safe(() => details()); };
+el('status').onchange = () => { resetResults(); safe(() => details()); };
+el('more').onclick = () => safe(async () => {
+  loadingMore = true; el('more').disabled = true;
+  try { await details(true); }
+  finally { loadingMore = false; el('more').disabled = false; }
+});
 el('all').onchange = () => {
-  for (const row of shown) if (row.status === 'mismatch' && !row.blocked) {
+  for (const row of shown) if (canReview(row) || canBlock(row)) {
     if (el('all').checked) selected.add(row.id); else selected.delete(row.id);
   }
   draw();
 };
-el('block').onclick = () => safe(async () => {
-  if (busy || !selected.size) return;
-  busy = true; updateActions();
-  try {
-    const { results } = await send('apply', { runId: selectedRun, rowIds: [...selected] });
-    selected.clear();
-    notice(`已确认屏蔽 ${results.filter(r => r.status === 'blocked').length} 个账号，${results.filter(r => ['stale', 'failed'].includes(r.status)).length} 项需核查。`);
-    await refresh(); await details(); await preview();
-  } finally { busy = false; updateActions(); }
+el('rerun').onclick = () => runReview(shown.filter(row => selected.has(row.id) && canReview(row)).map(row => row.id));
+el('block').onclick = () => perform(async () => {
+  const rowIds = shown.filter(row => selected.has(row.id) && canBlock(row)).map(row => row.id);
+  const { results } = await send('apply', { runId: selectedRun, rowIds });
+  rowIds.forEach(id => selected.delete(id));
+  notice(`已确认屏蔽 ${results.filter(row => row.status === 'blocked').length} 个账号，${results.filter(row => ['stale', 'failed'].includes(row.status)).length} 项需核查。`);
+  await preview(); await refresh(); await details();
 });
+
 safe(async () => {
-  ({ fixedSol } = await send('modelScope'));
-  el('fixedSol').checked = fixedSol;
-  el('fixedSol').disabled = false;
-  await refresh();
-  await preview();
+  savedInspection = await send('inspection');
+  el('cron').value = savedInspection.cron;
+  el('cron').disabled = false;
+  for (const model of savedInspection.models) chosen.add(model);
+  selectedAccounts = savedInspection.accountIds === null ? null : new Set(savedInspection.accountIds);
+  drawModelPicker();
+  try { await preview(); }
+  finally { await refresh(); }
 });
-setInterval(() => { if (!document.hidden && !busy) safe(refresh); }, 3000);
+setInterval(() => {
+  if (document.hidden || busy || loadingMore || polling) return;
+  polling = true;
+  safe(async () => { try { await refresh(); } finally { polling = false; } });
+}, 3000);

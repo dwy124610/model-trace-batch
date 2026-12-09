@@ -32,7 +32,7 @@ def command(args):
                 raise ValueError('需要允许运行部署脚本的终端使用辅助功能')
             if result.returncode == 78:
                 raise ValueError('请打开 Magpie 原生窗口后验收')
-            raise ValueError('原生 Magpie 侧栏未能打开模型指纹批检')
+            raise ValueError('原生 Magpie 侧栏未能打开 gpt 降智指纹批检')
         raise ValueError(f'{args[0]} 未完成操作（退出码 {result.returncode}）')
     return result.stdout
 
@@ -47,7 +47,7 @@ def registration(config):
 
     found = [row for row in config['plugins'] if not row.get('off') and matches(row['spec'])]
     if len(found) > 1:
-        raise ValueError('Magpie 中有多条已启用的模型指纹批检记录')
+        raise ValueError('Magpie 中有多条已启用的 gpt 降智指纹批检记录')
     return found[0] if found else None
 
 
@@ -60,7 +60,7 @@ def stage(temp):
     packed = json.loads(command(['npm', 'pack', '--ignore-scripts', '--json', '--pack-destination', str(temp)]))
     entries = packed if isinstance(packed, list) else list(packed.values())
     if len(entries) != 1 or entries[0].get('name') != NAME:
-        raise ValueError('npm 没有生成预期的模型指纹批检包')
+        raise ValueError('npm 没有生成预期的 gpt 降智指纹批检包')
     archive = temp / Path(entries[0]['filename']).name
     release = RELEASES / hashlib.sha256(archive.read_bytes()).hexdigest()[:20]
     if not release.exists():
@@ -125,7 +125,7 @@ def runtime(port):
     page = request(port, '/')
     key = re.search(rb'name="modeltrace-page" content="([A-Za-z0-9_-]{43})"', page)
     if not key:
-        raise ValueError(f'端口 {port} 上的服务不是模型指纹批检')
+        raise ValueError(f'端口 {port} 上的服务不是 gpt 降智指纹批检')
     token = key[1].decode('ascii')
     state = json.loads(request(port, '/v1/page', b'{"op":"state"}', token))
     if not isinstance(state, dict) or state.get('version') != 1:
@@ -167,10 +167,10 @@ def deploy(verify_only):
         row = registration(config)
         port = int(((row or {}).get('options') or {}).get('port', 45676))
         if not 1024 <= port <= 65535:
-            raise ValueError('模型指纹批检的回环端口无效')
+            raise ValueError('gpt 降智指纹批检的回环端口无效')
         if verify_only:
             if not row:
-                raise ValueError('Magpie 尚未启用模型指纹批检')
+                raise ValueError('Magpie 尚未启用 gpt 降智指纹批检')
             verify_runtime(port, installed_package(row))
             verify_native(port, pid)
             return
@@ -212,6 +212,7 @@ def deploy(verify_only):
                     write_registry(original, candidate)
                     replacement = candidate
                 else:
+                    command(['magpie', 'plugin', 'off', str(ENTRY)])
                     command(['magpie', 'plugin', 'on', str(ENTRY)])
                 verify_runtime(port, release, old_token, check_scope=True)
                 verify_native(port, pid)
@@ -225,13 +226,14 @@ def deploy(verify_only):
                     if replacement is not None:
                         write_registry(replacement, original)
                     elif not migrating:
+                        command(['magpie', 'plugin', 'off', str(ENTRY)])
                         command(['magpie', 'plugin', 'on', str(ENTRY)])
                     if old_package and old_token:
                         verify_runtime(port, old_package)
                 except (OSError, ValueError, subprocess.SubprocessError) as rollback:
                     raise ValueError(f'{error}。回滚检查失败：{rollback}') from rollback
                 raise ValueError(f'{error}。已恢复部署前的本机入口。') from error
-        print(f'模型指纹批检已部署到 {ENTRY}')
+        print(f'gpt 降智指纹批检已部署到 {ENTRY}')
 
 
 if __name__ == '__main__':

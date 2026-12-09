@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 
 const providerPattern = /^[a-z0-9][a-z0-9_.-]{0,127}$/;
 const accountPattern = /^[a-z0-9][a-z0-9_-]{0,127}$/i;
@@ -28,20 +28,31 @@ function retryTime(header) {
   return Number.isFinite(timestamp) ? Math.max(0, timestamp - Date.now()) : 2_000;
 }
 
-export function matchesRoute(route, target) {
-  if (route?.done !== true || route.pinned !== target.pin || (route.model ?? route.asked) !== target.model || !Array.isArray(route.tries)) return false;
+const targetsRoute = (route, target) => route?.pinned === target.pin && (route.model ?? route.asked) === target.model;
+
+function targetAttempt(route, target, allowRetries = false) {
+  if (!targetsRoute(route, target) || !Array.isArray(route.tries)) return;
   const tries = route.tries.filter(turn => turn.id);
-  if (tries.length !== 1 || tries[0].done !== true || !(tries[0].status >= 200 && tries[0].status < 300)) return false;
-  const trial = tries[0];
+  if (!tries.length || (!allowRetries && tries.length !== 1) || !tries.every(trial => matchesSeat(route, trial, target))) return;
+  return tries.at(-1);
+}
+
+function matchesSeat(route, trial, target) {
   if (trial.model && trial.model !== target.model && trial.model !== target.model.slice(target.provider.length + 1)) return false;
-  const seat = [...(route.order ?? []), ...(route.left ?? [])].find(entry => entry.id === trial.id && entry.provider === target.provider);
-  if (!seat || (seat.model && seat.model !== target.model && seat.model !== target.model.slice(target.provider.length + 1))) return false;
+  const candidates = [...(route.order ?? []), ...(route.left ?? [])];
+  const seat = candidates.find(entry => entry.id === trial.id && entry.provider === target.provider);
+  if (!seat || (seat.model && seat.model !== target.model && seat.model !== target.model.slice(target.provider.length + 1))) return;
   if (target.kind === 'key') {
     // A provider with one live key is reported as the provider itself after native pin validation.
     return seat.id === `${target.provider}#${target.nativeId}` || (seat.id === target.provider && seat.kind === 'provider');
   }
   return seat.kind === 'account' && [seat.user, seat.who].some(user =>
     typeof user === 'string' && target.user && user.toLowerCase() === target.user.toLowerCase());
+}
+
+export function matchesRoute(route, target) {
+  const trial = targetAttempt(route, target);
+  return route?.done === true && trial?.done === true && trial.status >= 200 && trial.status < 300;
 }
 
 function safeLabel(user, kind, id) {
@@ -52,7 +63,7 @@ function safeLabel(user, kind, id) {
   return `${part(login)}••${domain ? '@' + part(domain) + '••' : ''} · ${id.slice(-6)}`;
 }
 
-export function createGateway({ url, secret, adminKey, fetcher = fetch }) {
+export function createGateway({ url, secret, adminKey, fetcher = fetch, probeTimeout = 120_000 }) {
   const origin = loopback(url);
   const keyShape = /^[\x21-\x7e]{12,512}$/;
   const canManage = keyShape.test(adminKey ?? '');
@@ -78,12 +89,12 @@ export function createGateway({ url, secret, adminKey, fetcher = fetch }) {
     catch { throw new ProbeError(signal?.aborted ? 'cancelled' : stop.aborted ? 'timeout' : 'invalid_response'); }
   }
 
-  async function accounts(provider, withModels = true) {
+  async function accounts(provider, withModels = true, signal) {
     if (provider && !providerPattern.test(provider)) throw new ProbeError('invalid_selection');
     const query = new URLSearchParams();
     if (withModels) query.set('models', 'full');
     if (provider) query.set('provider', provider);
-    const response = await request(`/v1/magpie/accounts?${query}`);
+    const response = await request(`/v1/magpie/accounts?${query}`, { signal });
     if (!Array.isArray(response?.data)) throw new ProbeError('invalid_catalog');
     const counts = new Map();
     const rows = response.data.flatMap(item => {
@@ -100,8 +111,10 @@ export function createGateway({ url, secret, adminKey, fetcher = fetch }) {
       }) : [];
       const models = [...new Set(modelRows.map(({ ref }) => ref))];
       const lowEffort = new Set(modelRows.filter(({ low }) => low).map(({ ref }) => ref));
+      const login = typeof user === 'string' && user.length <= 320 && user.trim() && !/[\p{Cc}\p{Cf}]/u.test(user) ? user.trim() : null;
+      const displayLabel = kind === 'key' ? `API Key · ${id}` : login || `订阅 · ${id}`;
       return [{ accountId, nativeId: id, pin, provider: pid, kind, user: typeof user === 'string' ? user : undefined,
-        label: safeLabel(user, kind, id), enabled: item.on === true, models, lowEffort }];
+        label: safeLabel(user, kind, id), displayLabel, enabled: item.on === true, models, lowEffort }];
     });
     return rows.filter(item => counts.get(item.accountId) === 1);
   }
@@ -118,12 +131,36 @@ export function createGateway({ url, secret, adminKey, fetcher = fetch }) {
 
   async function probe(target, challenge, signal) {
     const cursor = await readTrace(traceCursor, signal);
-    const response = await request('/v1/chat/completions', {
-      body: { model: target.model, messages: [{ role: 'user', content: challenge.prompt }], max_tokens: 4096, stream: false,
-        ...(target.lowEffort?.has(target.model) ? { reasoning_effort: 'low' } : {}) },
-      headers: { 'User-Agent': 'Magpie-ModelTrace', 'X-Magpie-Account': target.pin },
-      timeout: 240_000, signal,
-    });
+    const session = 'magpie-modeltrace-' + randomUUID();
+    let response;
+    try {
+      response = await request('/v1/chat/completions', {
+        body: { model: target.model, messages: [{ role: 'user', content: challenge.prompt }], max_tokens: 4096, stream: false,
+          ...(target.lowEffort?.has(target.model) ? { reasoning_effort: 'low' } : {}) },
+        headers: { 'User-Agent': 'Magpie-ModelTrace', 'X-Magpie-Account': target.pin, 'X-Magpie-Session': session },
+        timeout: probeTimeout, signal,
+      });
+      if (response?.error || !response?.choices?.[0]) throw new ProbeError('invalid_response');
+    } catch (error) {
+      if (!(error instanceof ProbeError) || error.code === 'cancelled' || signal?.aborted) throw error;
+      error.probe = true;
+      try {
+        const trace = await readTrace(cursor.seq, signal);
+        const matching = trace.routes.filter(route => route.seq > cursor.seq && route.session === session);
+        // A failure has no completion ID. Correlate the request session and verify its actual account attempt.
+        if (trace.pid === cursor.pid && matching.length === 1) {
+          const route = matching[0];
+          const trial = targetAttempt(route, target, true);
+          error.attributed = Boolean(trial && (error.httpStatus
+            ? route.done === true && route.status === error.httpStatus && trial.done === true && trial.status >= 400
+            : error.code === 'timeout' || error.code === 'invalid_response' ||
+              route.done === true && trial.done === true && trial.status >= 400));
+        }
+      } catch {
+        // Keep the request diagnosis when trace evidence is unavailable.
+      }
+      throw error;
+    }
     const choice = response?.choices?.[0];
     if (choice?.message?.refusal || choice?.finish_reason !== 'stop') throw new ProbeError('invalid_sample');
     const content = choice.message?.content;
@@ -133,7 +170,7 @@ export function createGateway({ url, secret, adminKey, fetcher = fetch }) {
     if (typeof response.id !== 'string' || !response.id || response.id.length > 256) {
       throw new ProbeError('route_unverified');
     }
-    // Magpie's plugin host strips session headers. Its trace records the completion ID it returned.
+    // Match the trace to the successful completion being scored.
     const trace = await readTrace(cursor.seq, signal);
     const matching = trace.routes.filter(route => route.responseId === response.id && route.seq > cursor.seq);
     if (trace.pid !== cursor.pid || matching.length !== 1 || !matchesRoute(matching[0], target)) {

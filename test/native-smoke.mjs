@@ -85,16 +85,22 @@ try {
   assert.equal(await gateway.update(accounts[0], false), false);
   const disabled = (await gateway.accounts('modeltrace-fixture', false)).find(account => account.accountId === accounts[0].accountId);
   assert.equal(disabled.enabled, false);
+  assert(sample(await gateway.probe({ ...disabled, model }, question), question.expected_count),
+    'Native pinning must probe a disabled account without enabling it');
+  assert.equal((await gateway.accounts('modeltrace-fixture', false)).find(account => account.accountId === disabled.accountId).enabled, false);
   assert.equal(await gateway.update(disabled, true), true);
-  async function mobile(input) {
+  async function mobile(input, status = 200) {
     const response = await fetch(page + '/v1/mobile', { method: 'POST', headers: {
       'Content-Type': 'application/json', 'X-ModelTrace-Service': endpoint.key,
     }, body: JSON.stringify({ input }) });
-    assert(response.ok);
+    assert.equal(response.status, status);
     return response.json();
   }
   assert.equal((await mobile({ op: 'state' })).manage, true);
-  const { runId } = await mobile({ op: 'start', provider: 'modeltrace-fixture', model });
+  assert.deepEqual(await mobile({ op: 'start', provider: 'modeltrace-fixture', model }, 400), { error: 'invalid_selection' });
+  assert.equal((await mobile({ op: 'preview' })).total, 0);
+  seen.clear();
+  const { runId } = await mobile({ op: 'start' });
   let detail;
   for (let attempt = 0; attempt < 70; attempt++) {
     detail = await mobile({ op: 'details', runId });
@@ -102,9 +108,26 @@ try {
     await Bun.sleep(100);
   }
   assert.equal(detail.run?.status, 'completed');
-  assert.equal(detail.rows.length, 2);
-  assert(detail.rows.every(row => row.evidence?.length >= 1), 'The real plugin worker must verify both accounts and reach scoring');
-  console.log('Verified native plugin scans on two pinned keys and native disable/restore readbacks.');
+  assert.equal(detail.rows.length, 0);
+  assert.equal(detail.run.reason, 'no_targets');
+  assert.equal(seen.size, 0, 'The plugin must not probe API keys or other providers');
+  const html = await (await fetch(page)).text();
+  const pageKey = html.match(/name="modeltrace-page" content="([\w-]{43})"/)?.[1];
+  assert(pageKey, 'The page must receive its own service key');
+  async function desktop(input) {
+    const response = await fetch(page + '/v1/page', { method: 'POST', headers: {
+      'Content-Type': 'application/json', 'X-ModelTrace-Page': pageKey, Origin: 'null',
+    }, body: JSON.stringify(input) });
+    assert(response.ok);
+    return response.json();
+  }
+  const preview = await desktop({ op: 'preview' });
+  assert.equal(preview.total, 0);
+  assert.deepEqual(preview.modelOptions, []);
+  assert.deepEqual(preview.accountOptions, []);
+  const named = await desktop({ op: 'details', runId });
+  assert.equal(named.rows.length, 0);
+  console.log('Verified native pinning while disabled without enabling the account, disable/restore readbacks, and exclusion of non-ChatGPT API keys.');
 } finally {
   upstream.stop(true);
   if (serving) { serving.kill(); await serving.exited; }
