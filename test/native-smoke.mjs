@@ -91,25 +91,29 @@ try {
     'Native pinning must probe a disabled account without enabling it');
   assert.equal((await gateway.accounts('modeltrace-fixture', false)).find(account => account.accountId === disabled.accountId).enabled, false);
   assert.equal(await gateway.update(disabled, true), true);
+  for (const name of ['mobile-v1.json', 'summary-v1.json', 'reports-v1.json']) {
+    assert.equal(existsSync(join(dataDir, name)), mobileBridge, name);
+  }
   const descriptor = join(dataDir, 'mobile-v1.json');
-  assert.equal(existsSync(descriptor), mobileBridge);
   const endpoint = mobileBridge ? JSON.parse(readFileSync(descriptor, 'utf8')) : { key: 'a'.repeat(43) };
   const mobileState = await fetch(page + '/v1/mobile', { method: 'POST', headers: {
     'Content-Type': 'application/json', 'X-ModelTrace-Service': endpoint.key,
   }, body: JSON.stringify({ input: {op: 'state'} }) });
   assert.equal(mobileState.status, mobileBridge ? 200 : 403);
   if (mobileBridge) assert.equal((await mobileState.json()).manage, true);
-  const reportsEndpoint = JSON.parse(readFileSync(join(dataDir, 'reports-v1.json'), 'utf8'));
+  const reportsEndpoint = mobileBridge ? JSON.parse(readFileSync(join(dataDir, 'reports-v1.json'), 'utf8')) : endpoint;
   async function reports(op, key = reportsEndpoint.key) {
     return fetch(page + '/v1/reports', { method: 'POST', headers: {
       'Content-Type': 'application/json', 'X-ModelTrace-Service': key,
     }, body: JSON.stringify({ input: { op } }) });
   }
   const reportsState = await reports('state');
-  assert.equal(reportsState.status, 200);
-  assert.equal((await reportsState.json()).readOnly, true);
-  assert.equal((await reports('start')).status, 403);
-  assert.equal((await reports('state', endpoint.key)).status, 403);
+  assert.equal(reportsState.status, mobileBridge ? 200 : 403);
+  if (mobileBridge) {
+    assert.equal((await reportsState.json()).readOnly, true);
+    assert.equal((await reports('start')).status, 403);
+    assert.equal((await reports('state', endpoint.key)).status, 403);
+  }
   const pageKey = html.match(/name="modeltrace-page" content="([\w-]{43})"/)?.[1];
   assert(pageKey, 'The page must receive its own service key');
   async function desktop(input, status = 200) {

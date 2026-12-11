@@ -400,7 +400,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     } finally { changing = false; }
   }
 
-  async function enableOnly(runId, rowIds) {
+  async function enableSelected(runId, rowIds) {
     if (changing || active?.mode === 'disabled' || guard.busy()) throw new ProbeError('write_busy');
     if (!gateway.canManage) throw new ProbeError('admin_required');
     changing = true;
@@ -418,51 +418,21 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
         }
         selectedIds.add(account.accountId);
       }
-      const enabled = [], alreadyEnabled = [], disabled = [], alreadyDisabled = [], failed = [];
-      if (!selectedIds.size) {
-        return { enabled, alreadyEnabled, disabled, alreadyDisabled, failed, stale, skippedDisable: true };
-      }
-      // Enable selected accounts first so Magpie never drops to zero active accounts.
+      const enabled = [], alreadyEnabled = [], failed = [];
       for (const account of accounts) {
         if (!selectedIds.has(account.accountId)) continue;
         try {
-          if (account.enabled) {
-            store.unblock(account.accountId);
-            guard.manualOverride(account.accountId);
-            alreadyEnabled.push(account.accountId);
-          } else {
-            await gateway.update(account, true);
-            store.unblock(account.accountId);
-            guard.manualOverride(account.accountId);
-            enabled.push(account.accountId);
-          }
+          const result = account.enabled ? alreadyEnabled : enabled;
+          if (!account.enabled) await gateway.update(account, true);
+          store.unblock(account.accountId);
+          guard.manualOverride(account.accountId);
+          result.push(account.accountId);
         } catch (error) {
           failed.push({ accountId: account.accountId, action: 'enable', reason: errorCode(error) });
         }
       }
-      if (!enabled.length && !alreadyEnabled.length) {
-        return { enabled, alreadyEnabled, disabled, alreadyDisabled, failed, stale, skippedDisable: true };
-      }
-      for (const account of accounts) {
-        if (selectedIds.has(account.accountId)) continue;
-        if (!account.enabled) {
-          alreadyDisabled.push(account.accountId);
-          continue;
-        }
-        try {
-          store.block(account, now());
-          await gateway.update(account, false);
-          store.confirmBlock(account.accountId);
-          guard.manualOverride(account.accountId);
-          disabled.push(account.accountId);
-        } catch (error) {
-          if (error instanceof ProbeError && ['account_unavailable', 'admin_required', 'request_rejected'].includes(error.code)) {
-            store.unblock(account.accountId);
-          }
-          failed.push({ accountId: account.accountId, action: 'disable', reason: errorCode(error) });
-        }
-      }
-      return { enabled, alreadyEnabled, disabled, alreadyDisabled, failed, stale, skippedDisable: false };
+      // Older bridge clients still read the disable fields.
+      return { enabled, alreadyEnabled, disabled: [], alreadyDisabled: [], failed, stale, skippedDisable: true };
     } finally { changing = false; }
   }
 
@@ -610,7 +580,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     if (op === 'enableOnly') {
       if (mobile && !page && input.confirmed !== true) throw new ProbeError('forbidden');
       if (controls && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds)) {
-        return enableOnly(runId, input.rowIds);
+        return enableSelected(runId, input.rowIds);
       }
     }
     if (op === 'restore' && Array.isArray(input.accountIds) && input.accountIds.length > 0 && input.accountIds.length <= 500 &&

@@ -39,7 +39,7 @@ python3 scripts/install-local-plugin.py --verify
 
 自用版管家通过本机只读授权读取巡检报告。卡片可以打开对应批次，系统提醒使用管家和手机已有的通知设置。
 
-桌面独立安装默认关闭桥接。使用 Magpie Mobile 自用版时，在本插件选项设为 `mobileBridge: true` 并重启宿主，或运行 `python3 scripts/install-local-plugin.py --enable-mobile-bridge`。已配对手机可选择账号和模型、开始或停止检测、二次校验、保存巡检设置以及确认「一键启用」。一键启用会先启用选中的非降智账号，再停用其余官方 ChatGPT 订阅，至少保留一个启用成功的账号才会执行后续停用。停用需要本机管理网关键，并由用户逐个确认。桥接凭本机私有的 `mobile-v1.json` 调用回环接口。已由插件管理的停用账号经复检验证恢复后可重新启用。
+桌面独立安装默认关闭桥接。使用 Magpie Mobile 自用版时，在本插件选项设为 `mobileBridge: true` 并重启宿主，或运行 `python3 scripts/install-local-plugin.py --enable-mobile-bridge`。已配对手机可选择账号和模型、开始或停止检测、二次校验、保存巡检设置以及确认「一键启用」。一键启用只启用选中的非降智账号。停用需要本机管理网关键，并由用户逐个确认。开启桥接后，本插件在私有目录生成回环接口授权。移动端操控使用 `mobile-v1.json`，管家读取报告使用独立的 `reports-v1.json`。已由插件管理的停用账号经复检验证恢复后可重新启用。
 
 ## 开发
 

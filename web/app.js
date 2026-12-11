@@ -247,7 +247,7 @@ function updateActions() {
   el('saveInspection').disabled = !dirty || busy;
   const count = el('selectedCount');
   const selections = [
-    enableAccounts && `已选 ${enableAccounts} 个未降智账号（一键启用将禁用其余官方账号）`,
+    enableAccounts && `已选 ${enableAccounts} 个可启用的账号`,
     reviews.length && `已选 ${reviews.length} 项待复核`,
     accounts && `已选 ${accounts} 个建议屏蔽账号`,
     (enables.length > 500 || reviews.length > 500 || blocks.length > 500) && '每次最多操作 500 项',
@@ -515,17 +515,8 @@ el('stopAccount').onclick = () => el('confirmAccount').close('stop');
 function confirmEnableOnly(rows) {
   const dialog = el('confirmEnableOnly');
   const accounts = new Map(rows.map(row => [row.accountId, row.label]));
-  const selectedIds = new Set(accounts.keys());
-  if (accountsLoaded) {
-    const toEnable = [...selectedIds].filter(id => accountOptions.some(account => account.id === id && !account.enabled)).length;
-    const toDisable = accountOptions.filter(account => !selectedIds.has(account.id) && account.enabled).length;
-    el('confirmEnableSummary').textContent =
-      `将保持或启用选中的 ${selectedIds.size} 个账号（其中 ${toEnable} 个将新启用），并禁用其余 ${toDisable} 个当前已启用的官方 ChatGPT 订阅账号。`;
-  } else {
-    el('confirmEnableSummary').textContent =
-      `将启用选中的 ${selectedIds.size} 个账号，并禁用其余所有官方 ChatGPT 订阅账号。`;
-  }
-  el('confirmEnableDetail').textContent = '此操作仅影响官方 ChatGPT 订阅账号，被禁用的账号后续可在「已屏蔽账号」中恢复。';
+  el('confirmEnableSummary').textContent = `将保持或启用选中的 ${accounts.size} 个账号。`;
+  el('confirmEnableDetail').textContent = '操作范围为下列账号。';
   el('confirmEnableList').replaceChildren(...[...accounts.values()].map(label => {
     const item = document.createElement('li');
     item.textContent = label;
@@ -708,26 +699,17 @@ el('enableOnly').onclick = () => perform(async () => {
   const runId = selectedRun;
   const rows = shown.filter(row => selected.has(row.id) && canEnable(row));
   if (!rows.length) return;
-  await preview();
   if (!await confirmEnableOnly(rows)) return;
   const result = await send('enableOnly', { runId, rowIds: rows.map(row => row.id) }, 120_000);
   const activeSelected = new Set([...result.enabled, ...result.alreadyEnabled]);
   for (const row of rows) if (activeSelected.has(row.accountId)) selected.delete(row.id);
-  if (result.skippedDisable) {
-    notice(result.failed.length
-      ? `选中的账号均未能启用（${result.failed.length} 项失败），为避免全部停用，已跳过禁用其余账号。`
-      : '选中的账号已不可用，未执行启停操作。');
-  } else {
-    const parts = [
-      `已启用 ${result.enabled.length} 个账号`,
-      result.alreadyEnabled.length && `保持启用 ${result.alreadyEnabled.length} 个`,
-      `已禁用其余 ${result.disabled.length} 个账号`,
-      result.alreadyDisabled.length && `原已禁用 ${result.alreadyDisabled.length} 个`,
-      result.stale.length && `${result.stale.length} 项已过期`,
-      result.failed.length && `${result.failed.length} 项失败需核查`,
-    ].filter(Boolean);
-    notice(`${parts.join('，')}。`);
-  }
+  const parts = [
+    `已启用 ${result.enabled.length} 个账号`,
+    result.alreadyEnabled.length && `保持启用 ${result.alreadyEnabled.length} 个`,
+    result.stale.length && `${result.stale.length} 项已过期`,
+    result.failed.length && `${result.failed.length} 项失败需核查`,
+  ].filter(Boolean);
+  notice(`${parts.join('，')}。`);
   await preview(); await refresh(); await details();
 });
 el('rerun').onclick = () => runReview(shown.filter(row => selected.has(row.id) && canReview(row)).map(row => row.id));

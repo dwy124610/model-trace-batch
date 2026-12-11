@@ -634,7 +634,7 @@ describe('batch service', () => {
     } finally { store.close(); }
   });
 
-  test('enableOnly enables selected non-degraded accounts first, disables all other official accounts, and respects safety guards', async () => {
+  test('enableOnly activates selected non-degraded accounts and preserves other accounts', async () => {
     const store = createStore(':memory:');
     store.set('accountConcurrency', 1);
     const now = Date.parse('2026-12-10T18:00:00+08:00');
@@ -709,7 +709,7 @@ describe('batch service', () => {
       expect(invalid).toMatchObject({ stale: [mismatchRow.id, reviewRow.id], skippedDisable: true, disabled: [] });
       expect(updates).toHaveLength(0);
 
-      // Safety gate: if enabling the only selected (disabled) account fails, do not disable others.
+      // A failed activation leaves the rest of the pool alone.
       failUpdate = (account, enabled) => enabled ? new ProbeError('upstream_error') : null;
       const aMatchRow = matchRows.find(row => row.accountId === accounts[0].accountId);
       const blockedBySafety = await page({ op: 'enableOnly', runId, rowIds: [aMatchRow.id] });
@@ -721,59 +721,32 @@ describe('batch service', () => {
       failUpdate = null;
       updates.length = 0;
 
-      // Happy path: select all 3 match rows (a twice + b once). Must enable a FIRST, keep b, disable c, d, f (not in batch!), ignore e, k, o.
       const res = await mobile({ op: 'enableOnly', runId, rowIds: matchRows.map(row => row.id), confirmed: true });
       expect(res).toEqual({
         enabled: [accounts[0].accountId],
         alreadyEnabled: [accounts[1].accountId],
-        disabled: [accounts[2].accountId, accounts[3].accountId, accounts[5].accountId],
-        alreadyDisabled: [accounts[4].accountId],
+        disabled: [],
+        alreadyDisabled: [],
         failed: [],
         stale: [],
-        skippedDisable: false,
+        skippedDisable: true,
       });
-      // Verify enable ran BEFORE any disable.
-      expect(updates[0]).toEqual([accounts[0].accountId, true]);
-      expect(updates.slice(1)).toEqual([
-        [accounts[2].accountId, false],
-        [accounts[3].accountId, false],
-        [accounts[5].accountId, false],
-      ]);
-      expect(accounts[0].enabled).toBe(true);
-      expect(accounts[1].enabled).toBe(true);
-      expect(accounts[2].enabled).toBe(false);
-      expect(accounts[3].enabled).toBe(false);
-      expect(accounts[4].enabled).toBe(false);
-      expect(accounts[5].enabled).toBe(false);
-      expect(accounts[6].enabled).toBe(true); // API key untouched
-      expect(accounts[7].enabled).toBe(true); // other provider untouched
-      // Account a removed from blocked; c, d, f added to blocked so they can be restored.
-      const blockedIds = (await page({ op: 'state' })).blocked.map(item => item.accountId).sort();
-      expect(blockedIds).toEqual([accounts[2].accountId, accounts[3].accountId, accounts[5].accountId].sort());
+      expect(updates).toEqual([[accounts[0].accountId, true]]);
+      expect(accounts.map(account => account.enabled)).toEqual([true, true, true, true, false, true, true, true]);
+      expect((await page({ op: 'state' })).blocked).toEqual([]);
 
-      // Disabled-recheck batch (mode: 'disabled') produces non_luna rows that also work with enableOnly,
-      // and partial disable failures keep going without leaving ghost blocks on 4xx rejection.
+      // A passing disabled-account recheck also supports explicit activation.
       scores.set(`${accounts[4].accountId}:codex/gpt-6.1-sol`, () => accepted('gpt-6.1-sol'));
-      scores.set(`${accounts[5].accountId}:codex/gpt-6.1-sol`, () => accepted('gpt-6.1-sol'));
       const recheck = await page({ op: 'start', mode: 'disabled' });
       await scanner.idle();
       const nonLunaRows = (await page({ op: 'details', runId: recheck.runId, resultStatus: 'non_luna' })).rows;
       const eRow = nonLunaRows.find(row => row.accountId === accounts[4].accountId);
       expect(eRow).toBeTruthy();
       updates.length = 0;
-      failUpdate = (account, enabled) => !enabled && account.accountId === accounts[0].accountId ? new ProbeError('request_rejected', 400) : null;
       const recheckEnable = await page({ op: 'enableOnly', runId: recheck.runId, rowIds: [eRow.id] });
-      expect(recheckEnable).toMatchObject({
-        enabled: [accounts[4].accountId],
-        alreadyEnabled: [],
-        disabled: [accounts[1].accountId],
-        failed: [{ accountId: accounts[0].accountId, action: 'disable', reason: 'request_rejected' }],
-        skippedDisable: false,
-      });
-      expect(updates[0]).toEqual([accounts[4].accountId, true]);
-      expect(accounts[4].enabled).toBe(true);
-      expect(accounts[0].enabled).toBe(true);
-      expect(accounts[1].enabled).toBe(false);
+      expect(recheckEnable).toMatchObject({ enabled: [accounts[4].accountId], failed: [], disabled: [] });
+      expect(updates).toEqual([[accounts[4].accountId, true]]);
+      expect(accounts.every(account => account.enabled)).toBe(true);
       expect(store.blockPending()).toHaveLength(0);
     } finally { store.close(); }
   });

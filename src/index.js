@@ -117,7 +117,7 @@ function start(directory, port, mobileBridge, remaining) {
     const host = createGateway({ url: gateway.addr || '127.0.0.1:3425', adminKey, secret: readPrivate(secretPath) });
     const fullToken = mobileBridge ? token() : undefined;
     const summaryToken = mobileBridge ? token() : undefined;
-    const reportsToken = token();
+    const reportsToken = mobileBridge ? token() : undefined;
     let scanner;
     // Take the one service port before recovering persisted runs.
     server = serveModelTrace({ port, fullToken, summaryToken, reportsToken, scanner: {
