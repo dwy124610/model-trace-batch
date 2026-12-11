@@ -62,7 +62,7 @@
           </nav>
         </div>
       </details>
-      <p class="muted account-help">换页和筛选保留已选账号。未启用账号仍可检测。</p>
+      <p class="muted account-help">换页和筛选保留已选账号。未启用账号仍可检测，额度已用完的账号不可选择。</p>
       <p id="estimate" class="muted">正在读取可检测范围…</p>
       <div class="toolbar">
         <label class="field">并发账号上限
@@ -109,6 +109,7 @@
             </select></span>
           </label>
           <div class="actions">
+            <button id="enableOnly" class="primary" type="button" disabled title="启用选中的未降智账号，并禁用其余所有官方 ChatGPT 订阅账号">一键启用</button>
             <button id="rerun" class="accent" type="button" disabled>二次校验</button>
             <button id="block" class="danger" type="button" disabled>屏蔽选中账号</button>
           </div>
@@ -152,6 +153,16 @@
     <div class="toolbar">
       <button id="skipAccount" type="button" autofocus>取消</button>
       <button id="stopAccount" class="danger" type="button">确认停用</button>
+    </div>
+  </dialog>
+  <dialog id="confirmEnableOnly" class="card" aria-labelledby="confirmEnableTitle">
+    <h2 id="confirmEnableTitle">一键启用选中账号</h2>
+    <p id="confirmEnableSummary"></p>
+    <p id="confirmEnableDetail" class="muted"></p>
+    <ul id="confirmEnableList" class="confirm-account-list"></ul>
+    <div class="toolbar">
+      <button id="cancelEnableOnly" type="button" autofocus>取消</button>
+      <button id="applyEnableOnly" class="primary" type="button">确认一键启用</button>
     </div>
   </dialog>
 </body>

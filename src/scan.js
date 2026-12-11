@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { bankVersion, challenges, expectedModel, officialGPT, outcome, sample, score } from './probes.js';
-import { ProbeError } from './gateway.js';
+import { exhaustedWindows, ProbeError } from './gateway.js';
 import { outcomes } from './store.js';
 import { currentSlot, defaultCron, parseCron } from './cron.js';
 import { createLunaGuard } from './luna-guard.js';
@@ -102,20 +102,60 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
   }
 
   function disabledTargets(accounts) {
-    return accounts.filter(account => officialAccount(account) && !account.enabled).map(account => {
+    return accounts.filter(account => officialAccount(account) && !account.enabled && !account.quotaExhausted).map(account => {
       const model = guard.recheckModel(account) ?? selectModel(account);
       return { ...account, recheck: true, model: model ?? '', expected: model ? expectedModel(model) : null };
     });
   }
 
-  async function catalog(provider, signal) {
+  function attachQuotas(accounts, quotaEntries, nowMs) {
+    const official = accounts.filter(officialAccount);
+    const codexQuotas = quotaEntries.filter(entry => entry.provider === 'codex' && (!entry.kind || entry.kind === 'subscription'));
+    const counts = new Map();
+    for (const entry of codexQuotas) {
+      const key = typeof entry.user === 'string' ? entry.user.trim().toLowerCase() : '';
+      if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const byUser = new Map();
+    for (const entry of codexQuotas) {
+      const key = typeof entry.user === 'string' ? entry.user.trim().toLowerCase() : '';
+      if (key && counts.get(key) === 1) byUser.set(key, entry);
+    }
+    const soleQuota = official.length === 1 && codexQuotas.length === 1 && !codexQuotas[0].user ? codexQuotas[0] : null;
+    return accounts.map(account => {
+      if (!officialAccount(account)) return account;
+      const key = typeof account.user === 'string' ? account.user.trim().toLowerCase() : '';
+      const entry = (key ? byUser.get(key) : null) ?? soleQuota;
+      const windows = entry ? exhaustedWindows(entry, nowMs) : (Array.isArray(account.exhaustedWindows) ? account.exhaustedWindows : []);
+      const quotaExhausted = Boolean(account.quotaExhausted || windows.length > 0);
+      if (!quotaExhausted) return account;
+      return { ...account, quotaExhausted: true, exhaustedWindows: windows };
+    });
+  }
+
+  async function loadCatalog(provider, signal) {
     const accounts = await gateway.accounts(provider, true, signal);
     if (!provider) displayLabels.clear();
     else for (const [id, entry] of displayLabels) if (entry.provider === provider) displayLabels.delete(id);
     for (const { accountId, displayLabel, provider: id } of accounts) {
       if (displayLabel) displayLabels.set(accountId, { provider: id, label: displayLabel });
     }
-    return accounts;
+    if (typeof gateway.quotas !== 'function' || (provider && provider !== 'codex') || !accounts.some(officialAccount)) {
+      return { accounts: attachQuotas(accounts, [], now()), quotaUnavailable: false };
+    }
+    try {
+      return { accounts: attachQuotas(accounts, await gateway.quotas('codex', signal), now()), quotaUnavailable: false };
+    } catch (error) {
+      if (signal?.aborted || (error instanceof ProbeError && error.code === 'cancelled')) throw error;
+      if (error instanceof ProbeError) {
+        return { accounts: attachQuotas(accounts, [], now()), quotaUnavailable: error.httpStatus !== 404 };
+      }
+      throw error;
+    }
+  }
+
+  async function catalog(provider, signal) {
+    return (await loadCatalog(provider, signal)).accounts;
   }
 
   function labelsForPage(rows) {
@@ -124,7 +164,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
 
   function targets(accounts, { provider, model, accountId, models, accountIds = null }) {
     const chosen = new Set(models);
-    const selected = accounts.filter(a => officialAccount(a) && (!provider || a.provider === provider) &&
+    const selected = accounts.filter(a => officialAccount(a) && !a.quotaExhausted && (!provider || a.provider === provider) &&
       (accountId ? a.accountId === accountId : accountIds === null || accountIds.includes(a.accountId)));
     return selected.flatMap(account => {
       const refs = account.models.filter(ref => (!model || ref === model) &&
@@ -137,7 +177,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
   }
 
   async function preview(scope, page, includeAccounts) {
-    const accounts = await catalog('codex');
+    const { accounts, quotaUnavailable } = await loadCatalog('codex');
     const available = targets(accounts, scope);
     const providers = [...new Set(available.map(item => item.provider))].sort();
     const models = [...new Set(available.map(item => item.model).filter(Boolean))].sort();
@@ -148,8 +188,10 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     const relevant = accounts.filter(officialAccount);
     return { ...result,
       accountOptions: relevant.map(account => ({ id: account.accountId,
-        label: account.displayLabel ?? account.label, enabled: account.enabled })),
+        label: account.displayLabel ?? account.label, enabled: account.enabled,
+        ...(account.quotaExhausted ? { quotaExhausted: true, exhaustedWindows: account.exhaustedWindows } : {}) })),
       modelOptions: [...new Set(relevant.flatMap(account => account.models.filter(officialGPT).map(modelName)))].sort(),
+      ...(quotaUnavailable ? { quotaUnavailable: true } : {}),
       ...(!page ? { selectedAccountIds: scope.accountIds } : {}) };
   }
 
@@ -289,7 +331,7 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
     for (const rowId of references) {
       const row = store.actionable(runId, rowId, undefined, 'review');
       const account = accounts.get(row?.accountId);
-      if (!row || row.bank !== bankVersion || !officialGPT(row.model) || !account || !officialAccount(account) || !account.models.includes(row.model) ||
+      if (!row || row.bank !== bankVersion || !officialGPT(row.model) || !account || !officialAccount(account) || account.quotaExhausted || !account.models.includes(row.model) ||
           expectedModel(row.model) !== row.expected) {
         stale.push(rowId);
         continue;
@@ -355,6 +397,72 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
         }
       }
       return { results };
+    } finally { changing = false; }
+  }
+
+  async function enableOnly(runId, rowIds) {
+    if (changing || active?.mode === 'disabled' || guard.busy()) throw new ProbeError('write_busy');
+    if (!gateway.canManage) throw new ProbeError('admin_required');
+    changing = true;
+    try {
+      const accounts = (await gateway.accounts('codex', false)).filter(officialAccount);
+      const byId = new Map(accounts.map(account => [account.accountId, account]));
+      const selectedIds = new Set();
+      const stale = [];
+      for (const rowId of [...new Set(rowIds)]) {
+        const row = store.enableable(runId, rowId);
+        const account = row && byId.get(row.accountId);
+        if (!row || !account || !officialGPT(row.model)) {
+          stale.push(rowId);
+          continue;
+        }
+        selectedIds.add(account.accountId);
+      }
+      const enabled = [], alreadyEnabled = [], disabled = [], alreadyDisabled = [], failed = [];
+      if (!selectedIds.size) {
+        return { enabled, alreadyEnabled, disabled, alreadyDisabled, failed, stale, skippedDisable: true };
+      }
+      // Enable selected accounts first so Magpie never drops to zero active accounts.
+      for (const account of accounts) {
+        if (!selectedIds.has(account.accountId)) continue;
+        try {
+          if (account.enabled) {
+            store.unblock(account.accountId);
+            guard.manualOverride(account.accountId);
+            alreadyEnabled.push(account.accountId);
+          } else {
+            await gateway.update(account, true);
+            store.unblock(account.accountId);
+            guard.manualOverride(account.accountId);
+            enabled.push(account.accountId);
+          }
+        } catch (error) {
+          failed.push({ accountId: account.accountId, action: 'enable', reason: errorCode(error) });
+        }
+      }
+      if (!enabled.length && !alreadyEnabled.length) {
+        return { enabled, alreadyEnabled, disabled, alreadyDisabled, failed, stale, skippedDisable: true };
+      }
+      for (const account of accounts) {
+        if (selectedIds.has(account.accountId)) continue;
+        if (!account.enabled) {
+          alreadyDisabled.push(account.accountId);
+          continue;
+        }
+        try {
+          store.block(account, now());
+          await gateway.update(account, false);
+          store.confirmBlock(account.accountId);
+          guard.manualOverride(account.accountId);
+          disabled.push(account.accountId);
+        } catch (error) {
+          if (error instanceof ProbeError && ['account_unavailable', 'admin_required', 'request_rejected'].includes(error.code)) {
+            store.unblock(account.accountId);
+          }
+          failed.push({ accountId: account.accountId, action: 'disable', reason: errorCode(error) });
+        }
+      }
+      return { enabled, alreadyEnabled, disabled, alreadyDisabled, failed, stale, skippedDisable: false };
     } finally { changing = false; }
   }
 
@@ -497,6 +605,12 @@ export function createScanner({ gateway, store, now = Date.now, scorer = score, 
       if (mobile && !page && input.confirmed !== true) throw new ProbeError('forbidden');
       if (controls && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds) && input.rowIds.length === 1) {
         return change(input, scope, false);
+      }
+    }
+    if (op === 'enableOnly') {
+      if (mobile && !page && input.confirmed !== true) throw new ProbeError('forbidden');
+      if (controls && typeof runId === 'string' && jobId.test(runId) && rowSelection(input.rowIds)) {
+        return enableOnly(runId, input.rowIds);
       }
     }
     if (op === 'restore' && Array.isArray(input.accountIds) && input.accountIds.length > 0 && input.accountIds.length <= 500 &&

@@ -164,6 +164,13 @@ export function createStore(path) {
           get('SELECT id FROM rows WHERE accountId = ? AND model = ? ORDER BY id DESC LIMIT 1', found.accountId, found.model)?.id !== rowId) return null;
       return found;
     },
+    enableable(id, rowId) {
+      const found = get('SELECT rows.*, runs.mode AS runMode, runs.status AS runStatus FROM rows JOIN runs ON runs.id = rows.runId WHERE rows.id = ? AND rows.runId = ?', rowId, id);
+      if (!found || found.provider !== 'codex' || found.runStatus === 'running') return null;
+      const row = stored(found);
+      const kind = resultStatus(row, found.runMode);
+      return kind === 'match' || kind === 'non_luna' ? row : null;
+    },
     blocks(provider) {
       const [sql, args] = filter(provider);
       return all(`SELECT accountId, provider, label, at FROM blocked WHERE confirmed = 1${sql} ORDER BY at DESC`, ...args);

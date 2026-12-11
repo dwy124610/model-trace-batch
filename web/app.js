@@ -11,7 +11,8 @@ const reasons = { rate_limited: '账号限流', forbidden: '权限不足', timeo
   invalid_cron: '请填写有效的五字段 Cron 表达式。',
   invalid_inspection_accounts: '开启巡检前，请先选择要检查的账号。', invalid_concurrency: '并发上限须为 1 到 6 的整数。',
   invalid_inspection_models: '开启自动巡检时，请选择至少一个有参考指纹的 GPT 模型，或选择全部模型。',
-  run_busy: '当前有检测或账号操作正在进行，请稍后再试。', invalid_selection: '检测范围无效，请重新选择。',
+  run_busy: '当前有检测或账号操作正在进行，请稍后再试。', write_busy: '当前有账号启停或复检正在进行，请稍后再试。',
+  invalid_selection: '检测范围无效，请重新选择。',
   host_restarted: 'Magpie 已重启', cancelled: '手动停止' };
 const lunaReason = reason => reason === 'luna_timeout' ? '请求达到 120 秒'
   : reason === 'luna_request_error' ? '模型请求报错' : reason?.startsWith('luna_http_') ? 'HTTP ' + reason.slice(10) : '';
@@ -34,9 +35,9 @@ function notice(text) {
   el('notice').hidden = !text;
 }
 
-async function send(op, params) {
+async function send(op, params, timeout = 45_000) {
   const response = await fetch('v1/page', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ModelTrace-Page': key },
-    body: JSON.stringify({ op, ...params }), signal: AbortSignal.timeout(45_000) });
+    body: JSON.stringify({ op, ...params }), signal: AbortSignal.timeout(timeout) });
   const data = await response.json();
   if (response.status === 403 && data.error === 'page_expired') {
     notice('插件服务已重启，正在重新连接页面。恢复后请重新开始检测。');
@@ -49,11 +50,17 @@ async function send(op, params) {
 
 const safe = action => void action().catch(error => notice(error.message));
 const modelSelection = () => [...chosen].sort();
+const isAccountExhausted = id => accountOptions.some(account => account.id === id && account.quotaExhausted);
 const accountSelection = () => selectedAccounts === null ? null : [...selectedAccounts].sort();
+const selectableAccountSelection = () => selectedAccounts === null ? null : [...selectedAccounts].filter(id => !isAccountExhausted(id)).sort();
 const cronInput = () => el('cron').value.trim().replace(/\s+/g, ' ');
-const scope = () => ({ models: modelSelection(), accountIds: accountSelection() });
+const scope = () => ({ models: modelSelection(), accountIds: selectableAccountSelection() });
 
-const isAccountSelected = id => selectedAccounts === null || selectedAccounts.has(id);
+const isAccountSelected = id => !isAccountExhausted(id) && (selectedAccounts === null || selectedAccounts.has(id));
+const exhaustedKey = account => account.quotaExhausted ? (account.exhaustedWindows?.join(',') || '1') : '';
+const accountTitle = account => account.quotaExhausted
+  ? `${account.label} · 额度已用完${account.exhaustedWindows?.length ? `（${account.exhaustedWindows.join(' / ')}）` : ''}`
+  : account.label;
 
 function matchingAccounts() {
   const keyword = el('accountQuery').value.trim().toLowerCase();
@@ -70,40 +77,56 @@ function drawAccounts() {
   const list = el('accountOptions');
   if (list.children.length !== visible.length || visible.some((account, index) =>
     list.children[index].dataset.id !== account.id || list.children[index].dataset.enabled !== String(account.enabled) ||
-    list.children[index].title !== account.label)) {
+    list.children[index].dataset.exhausted !== exhaustedKey(account) || list.children[index].title !== accountTitle(account))) {
     const focused = list.contains(document.activeElement) ? document.activeElement.value : null;
     list.replaceChildren(...visible.map(account => {
       const label = document.createElement('label');
       label.className = 'account-option';
       label.dataset.id = account.id;
       label.dataset.enabled = account.enabled;
-      label.title = account.label;
+      label.dataset.exhausted = exhaustedKey(account);
+      label.title = accountTitle(account);
       const check = document.createElement('input');
       check.type = 'checkbox'; check.value = account.id;
       const text = document.createElement('span');
       text.className = 'account-name';
       text.textContent = account.label;
+      const badges = document.createElement('span');
+      badges.className = 'account-badges';
       const status = document.createElement('span');
       status.className = 'account-badge';
       status.textContent = account.enabled ? '已启用' : '未启用';
-      label.append(check, text, status);
+      badges.append(status);
+      if (account.quotaExhausted) {
+        const quota = document.createElement('span');
+        quota.className = 'account-badge account-badge-exhausted';
+        quota.textContent = '额度已用完';
+        badges.append(quota);
+      }
+      label.append(check, text, badges);
       return label;
     }));
     if (focused !== null) [...list.querySelectorAll('input')].find(check => check.value === focused)?.focus({ preventScroll: true });
   }
   for (const check of list.querySelectorAll('input')) {
-    check.checked = isAccountSelected(check.value);
-    check.disabled = busy;
+    const exhausted = isAccountExhausted(check.value);
+    check.checked = !exhausted && isAccountSelected(check.value);
+    check.disabled = busy || exhausted;
     check.parentElement.toggleAttribute('data-selected', check.checked);
   }
-  const count = accountOptions.filter(account => isAccountSelected(account.id)).length;
-  const matchedCount = matches.filter(account => isAccountSelected(account.id)).length;
+  const selectable = accountOptions.filter(account => !account.quotaExhausted);
+  const exhaustedCount = accountOptions.length - selectable.length;
+  const selectableMatches = matches.filter(account => !account.quotaExhausted);
+  const count = selectable.filter(account => isAccountSelected(account.id)).length;
+  const matchedCount = selectableMatches.filter(account => isAccountSelected(account.id)).length;
   const all = el('allAccounts');
-  all.checked = matches.length > 0 && matchedCount === matches.length;
+  all.checked = selectableMatches.length > 0 && matchedCount === selectableMatches.length;
   all.indeterminate = matchedCount > 0 && !all.checked;
-  all.disabled = !matches.length || busy;
-  el('clearAccountSelection').disabled = !accountsLoaded || (selectedAccounts === null ? !accountOptions.length : !selectedAccounts.size) || busy;
-  el('accountCount').textContent = accountsLoaded ? `已选 ${count} / ${accountOptions.length}` : '正在读取…';
+  all.disabled = !selectableMatches.length || busy;
+  el('clearAccountSelection').disabled = !accountsLoaded || !count || busy;
+  el('accountCount').textContent = accountsLoaded
+    ? (exhaustedCount ? `已选 ${count} / ${selectable.length}（${exhaustedCount} 个额度已用完）` : `已选 ${count} / ${accountOptions.length}`)
+    : '正在读取…';
   const hasKeyword = el('accountQuery').value.length > 0;
   el('clearAccountQuery').hidden = !hasKeyword;
   el('resetAccountFilters').disabled = accountStatus === 'all' && !hasKeyword;
@@ -167,12 +190,12 @@ async function preview() {
     if (revision !== previewRevision) return;
     modelOptions = data.modelOptions;
     accountOptions = data.accountOptions;
-    if (selectedAccounts === null) selectedAccounts = new Set(accountOptions.map(account => account.id));
+    if (selectedAccounts === null) selectedAccounts = new Set(accountOptions.filter(account => !account.quotaExhausted).map(account => account.id));
     accountsLoaded = true;
     drawAccounts();
     el('model').disabled = false;
     supported = data.supported;
-    el('estimate').textContent = `${data.accounts} 个账号 · ${data.supported}/${data.total} 个组合有参考指纹 · 首测 ${data.supported * 3} 条请求`;
+    el('estimate').textContent = `${data.accounts} 个账号 · ${data.supported}/${data.total} 个组合有参考指纹 · 首测 ${data.supported * 3} 条请求${data.quotaUnavailable ? ' · 额度状态暂未获取' : ''}`;
     connection(true);
     drawModelPicker();
   } catch (error) {
@@ -181,20 +204,27 @@ async function preview() {
     el('estimate').textContent = '暂时无法读取可检测范围。';
     throw error;
   } finally {
-    if (revision === previewRevision) updateActions();
+    if (revision === previewRevision) {
+      if (shown.length) draw();
+      else updateActions();
+    }
   }
 }
 
 const chatGPT = row => row.provider === 'codex' && row.expected?.startsWith('gpt-');
-const canReview = row => shownRun?.mode !== 'disabled' && chatGPT(row) && shownRun?.status !== 'running' && row.status === 'review' && row.expected;
+const canReview = row => shownRun?.mode !== 'disabled' && chatGPT(row) && shownRun?.status !== 'running' && row.status === 'review' && row.expected && !isAccountExhausted(row.accountId);
 const canBlock = row => shownRun?.mode !== 'disabled' && chatGPT(row) && shownRun?.status !== 'running' && row.status === 'mismatch' && !row.blocked && state?.manage;
+const canEnable = row => chatGPT(row) && shownRun?.status !== 'running' && ['match', 'non_luna'].includes(row.resultStatus) && state?.manage;
+const canSelectRow = row => canReview(row) || canBlock(row) || canEnable(row);
 
 function updateActions() {
   const active = state?.active;
-  const eligible = shown.filter(row => canReview(row) || canBlock(row));
+  const eligible = shown.filter(canSelectRow);
   const checked = eligible.filter(row => selected.has(row.id));
+  const enables = checked.filter(canEnable);
   const reviews = checked.filter(canReview);
   const blocks = checked.filter(canBlock);
+  const enableAccounts = new Set(enables.map(row => row.accountId)).size;
   const accounts = new Set(blocks.map(row => row.accountId)).size;
   const all = el('all');
   all.checked = Boolean(eligible.length && checked.length === eligible.length);
@@ -205,6 +235,8 @@ function updateActions() {
   el('lunaGuard').disabled = !state?.manage || busy;
   el('cancel').disabled = !active || busy || stopping === active;
   el('cancel').textContent = active && stopping === active ? '正在停止…' : '停止检测';
+  el('enableOnly').disabled = !enables.length || busy || enables.length > 500;
+  el('enableOnly').textContent = enableAccounts ? `一键启用（${enableAccounts}）` : '一键启用';
   el('rerun').disabled = !reviews.length || Boolean(active) || busy || reviews.length > 500;
   el('rerun').textContent = reviews.length ? `二次校验（${reviews.length}）` : '二次校验';
   el('block').disabled = !blocks.length || busy || blocks.length > 500;
@@ -214,11 +246,19 @@ function updateActions() {
     JSON.stringify(accountSelection()) !== JSON.stringify(savedInspection.accountIds === null ? null : [...savedInspection.accountIds].sort()));
   el('saveInspection').disabled = !dirty || busy;
   const count = el('selectedCount');
-  const selections = [reviews.length && `已选 ${reviews.length} 项待复核`, accounts && `已选 ${accounts} 个建议屏蔽账号`,
-    (reviews.length > 500 || blocks.length > 500) && '每次最多操作 500 项'].filter(Boolean);
+  const selections = [
+    enableAccounts && `已选 ${enableAccounts} 个未降智账号（一键启用将禁用其余官方账号）`,
+    reviews.length && `已选 ${reviews.length} 项待复核`,
+    accounts && `已选 ${accounts} 个建议屏蔽账号`,
+    (enables.length > 500 || reviews.length > 500 || blocks.length > 500) && '每次最多操作 500 项',
+  ].filter(Boolean);
   count.textContent = selections.join(' · ');
   count.hidden = !selections.length;
-  for (const button of el('rows').querySelectorAll('.row-action button')) button.disabled = Boolean(active) || busy;
+  for (const button of el('rows').querySelectorAll('.row-action button')) {
+    const exhausted = isAccountExhausted(button.dataset.accountId);
+    button.disabled = Boolean(active) || busy || exhausted;
+    button.title = exhausted ? '该账号额度已用完，暂不可测试' : '';
+  }
   drawAccounts();
 }
 
@@ -250,7 +290,7 @@ function draw() {
   for (const entry of shown) {
     const row = body.insertRow();
     const select = row.insertCell();
-    if (canBlock(entry) || canReview(entry)) {
+    if (canSelectRow(entry)) {
       const check = document.createElement('input');
       check.type = 'checkbox'; check.checked = selected.has(entry.id);
       check.setAttribute('aria-label', `选择 ${entry.provider} ${entry.label} ${entry.model}`);
@@ -285,6 +325,7 @@ function draw() {
     if (chatGPT(entry) && shownRun?.status !== 'running' && entry.expected) {
       const action = document.createElement('button');
       action.type = 'button'; action.textContent = canReview(entry) ? '二次校验' : '复测';
+      action.dataset.accountId = entry.accountId;
       action.onclick = canReview(entry) ? () => runReview([entry.id]) :
         () => runScan({ provider: entry.provider, model: entry.model, accountId: entry.accountId, models: [] });
       actions.append(action);
@@ -471,6 +512,35 @@ function confirmAccount(label) {
 el('skipAccount').onclick = () => el('confirmAccount').close();
 el('stopAccount').onclick = () => el('confirmAccount').close('stop');
 
+function confirmEnableOnly(rows) {
+  const dialog = el('confirmEnableOnly');
+  const accounts = new Map(rows.map(row => [row.accountId, row.label]));
+  const selectedIds = new Set(accounts.keys());
+  if (accountsLoaded) {
+    const toEnable = [...selectedIds].filter(id => accountOptions.some(account => account.id === id && !account.enabled)).length;
+    const toDisable = accountOptions.filter(account => !selectedIds.has(account.id) && account.enabled).length;
+    el('confirmEnableSummary').textContent =
+      `将保持或启用选中的 ${selectedIds.size} 个账号（其中 ${toEnable} 个将新启用），并禁用其余 ${toDisable} 个当前已启用的官方 ChatGPT 订阅账号。`;
+  } else {
+    el('confirmEnableSummary').textContent =
+      `将启用选中的 ${selectedIds.size} 个账号，并禁用其余所有官方 ChatGPT 订阅账号。`;
+  }
+  el('confirmEnableDetail').textContent = '此操作仅影响官方 ChatGPT 订阅账号，被禁用的账号后续可在「已屏蔽账号」中恢复。';
+  el('confirmEnableList').replaceChildren(...[...accounts.values()].map(label => {
+    const item = document.createElement('li');
+    item.textContent = label;
+    return item;
+  }));
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'enable'), { once: true });
+    dialog.returnValue = '';
+    dialog.showModal();
+  });
+}
+
+el('cancelEnableOnly').onclick = () => el('confirmEnableOnly').close();
+el('applyEnableOnly').onclick = () => el('confirmEnableOnly').close('enable');
+
 function clearLinkedRun() {
   if (!linkedRun) return;
   linkedRun = '';
@@ -569,8 +639,8 @@ el('clearAccountSelection').onclick = () => {
 };
 el('allAccounts').onchange = () => {
   const checked = el('allAccounts').checked;
-  const matches = matchingAccounts();
-  selectedAccounts ??= new Set(accountOptions.map(account => account.id));
+  const matches = matchingAccounts().filter(account => !account.quotaExhausted);
+  selectedAccounts ??= new Set(accountOptions.filter(account => !account.quotaExhausted).map(account => account.id));
   for (const { id } of matches) {
     if (checked) selectedAccounts.add(id); else selectedAccounts.delete(id);
   }
@@ -579,8 +649,8 @@ el('allAccounts').onchange = () => {
 };
 el('accountOptions').onchange = event => {
   const check = event.target;
-  if (check.type !== 'checkbox') return;
-  if (selectedAccounts === null) selectedAccounts = new Set(accountOptions.map(account => account.id));
+  if (check.type !== 'checkbox' || isAccountExhausted(check.value)) return;
+  if (selectedAccounts === null) selectedAccounts = new Set(accountOptions.filter(account => !account.quotaExhausted).map(account => account.id));
   if (check.checked) selectedAccounts.add(check.value); else selectedAccounts.delete(check.value);
   drawAccounts();
   safe(preview);
@@ -629,11 +699,37 @@ el('more').onclick = () => safe(async () => {
   finally { loadingMore = false; el('more').disabled = false; }
 });
 el('all').onchange = () => {
-  for (const row of shown) if (canReview(row) || canBlock(row)) {
+  for (const row of shown) if (canSelectRow(row)) {
     if (el('all').checked) selected.add(row.id); else selected.delete(row.id);
   }
   draw();
 };
+el('enableOnly').onclick = () => perform(async () => {
+  const runId = selectedRun;
+  const rows = shown.filter(row => selected.has(row.id) && canEnable(row));
+  if (!rows.length) return;
+  await preview();
+  if (!await confirmEnableOnly(rows)) return;
+  const result = await send('enableOnly', { runId, rowIds: rows.map(row => row.id) }, 120_000);
+  const activeSelected = new Set([...result.enabled, ...result.alreadyEnabled]);
+  for (const row of rows) if (activeSelected.has(row.accountId)) selected.delete(row.id);
+  if (result.skippedDisable) {
+    notice(result.failed.length
+      ? `选中的账号均未能启用（${result.failed.length} 项失败），为避免全部停用，已跳过禁用其余账号。`
+      : '选中的账号已不可用，未执行启停操作。');
+  } else {
+    const parts = [
+      `已启用 ${result.enabled.length} 个账号`,
+      result.alreadyEnabled.length && `保持启用 ${result.alreadyEnabled.length} 个`,
+      `已禁用其余 ${result.disabled.length} 个账号`,
+      result.alreadyDisabled.length && `原已禁用 ${result.alreadyDisabled.length} 个`,
+      result.stale.length && `${result.stale.length} 项已过期`,
+      result.failed.length && `${result.failed.length} 项失败需核查`,
+    ].filter(Boolean);
+    notice(`${parts.join('，')}。`);
+  }
+  await preview(); await refresh(); await details();
+});
 el('rerun').onclick = () => runReview(shown.filter(row => selected.has(row.id) && canReview(row)).map(row => row.id));
 el('block').onclick = () => perform(async () => {
   const runId = selectedRun;

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { currentSlot, createScanner } from '../src/scan.js';
 import { createStore } from '../src/store.js';
-import { createGateway, matchesRoute, ProbeError } from '../src/gateway.js';
+import { createGateway, exhaustedWindows, matchesRoute, ProbeError } from '../src/gateway.js';
 import { bankVersion, challenges, outcome, sample, score } from '../src/probes.js';
 import provenance from '../vendor/provenance.json' with { type: 'json' };
 
@@ -522,6 +522,259 @@ describe('batch service', () => {
       entries = entries.slice(1);
       await page({ op: 'preview' });
       expect((await page({ op: 'details', runId })).rows[0].label).toBe(accounts[0].label);
+    } finally { store.close(); }
+  });
+
+  test('exhausted quota accounts are marked unselectable and excluded from preview, scans, disabled rechecks and reruns', async () => {
+    const now = Date.parse('2026-12-10T18:00:00+08:00');
+    const future = '2026-12-10T22:00:00+08:00';
+    const past = '2026-12-10T17:00:00+08:00';
+    expect(exhaustedWindows({ windows: [{ name: '5 hours', remaining: 0, resetsAt: future }, { name: '7 days', remaining: 80, resetsAt: future }] }, now)).toEqual(['5 hours']);
+    expect(exhaustedWindows({ windows: [{ name: '5 hours', remaining: 100, resetsAt: future }, { name: '7 days', remaining: 0, resetsAt: future }] }, now)).toEqual(['7 days']);
+    expect(exhaustedWindows({ windows: [{ name: '5 hours', remaining: 0, unlimited: true, resetsAt: future }] }, now)).toEqual([]);
+    expect(exhaustedWindows({ windows: [{ name: '5 hours', remaining: 0, resetsAt: past }] }, now)).toEqual([]);
+    expect(exhaustedWindows({ error: 'sign-in expired', windows: [] }, now)).toEqual([]);
+    expect(exhaustedWindows({ windows: [{ name: 'Weekly', remaining: null, used: 100, resetsAt: future }] }, now)).toEqual(['Weekly']);
+
+    const store = createStore(':memory:');
+    let quotaStatus = 200;
+    let quotaEntries = [
+      { provider: 'codex', kind: 'subscription', user: 'healthy@example.invalid', windows: [{ name: '5 hours', remaining: 50, resetsAt: future }, { name: '7 days', remaining: 90, resetsAt: future }] },
+      { provider: 'codex', kind: 'subscription', user: 'fiveh@example.invalid', windows: [{ name: '5 hours', remaining: 0, resetsAt: future }, { name: '7 days', remaining: 80, resetsAt: future }] },
+      { provider: 'codex', kind: 'subscription', user: 'week@example.invalid', windows: [{ name: '5 hours', remaining: 100, resetsAt: future }, { name: '7 days', remaining: 0, resetsAt: future }] },
+      { provider: 'codex', kind: 'subscription', user: 'off-empty@example.invalid', windows: [{ name: '7 days', remaining: 0, resetsAt: future }] },
+      { provider: 'codex', kind: 'subscription', user: 'off-ok@example.invalid', windows: [{ name: '5 hours', remaining: 100, resetsAt: future }] },
+      { provider: 'codex', kind: 'subscription', user: 'expired@example.invalid', error: 'sign-in has expired', windows: [] },
+    ];
+    const rawAccounts = [
+      { provider: 'codex', id: 'acc-healthy', pin: 'codex/acc-healthy', kind: 'account', user: 'healthy@example.invalid', on: true, models: ['codex/gpt-6.1-sol'] },
+      { provider: 'codex', id: 'acc-fiveh', pin: 'codex/acc-fiveh', kind: 'account', user: 'fiveh@example.invalid', on: true, models: ['codex/gpt-6.1-sol'] },
+      { provider: 'codex', id: 'acc-week', pin: 'codex/acc-week', kind: 'account', user: 'week@example.invalid', on: true, models: ['codex/gpt-6.1-sol'] },
+      { provider: 'codex', id: 'acc-off-empty', pin: 'codex/acc-off-empty', kind: 'account', user: 'off-empty@example.invalid', on: false, models: ['codex/gpt-6.1-sol'] },
+      { provider: 'codex', id: 'acc-off-ok', pin: 'codex/acc-off-ok', kind: 'account', user: 'off-ok@example.invalid', on: false, models: ['codex/gpt-6.1-sol'] },
+      { provider: 'codex', id: 'acc-expired', pin: 'codex/acc-expired', kind: 'account', user: 'expired@example.invalid', on: true, models: ['codex/gpt-6.1-sol'] },
+    ];
+    const httpGateway = createGateway({
+      url: '127.0.0.1:3425',
+      secret: 'quota-fixture',
+      fetcher: async url => {
+        if (String(url).includes('/v1/magpie/quotas')) {
+          return quotaStatus === 200 ? Response.json({ data: quotaEntries }) : new Response('err', { status: quotaStatus });
+        }
+        return Response.json({ data: rawAccounts });
+      },
+    });
+    const probed = [];
+    let verdict = () => ({ accepted: null, candidate: 'gpt-6-sol', score: 0.52, reason: 'insufficient_margin_over_rival' });
+    const scanner = createScanner({
+      store,
+      now: () => now,
+      sleep: skipDelay,
+      scorer: () => verdict(),
+      gateway: {
+        accounts: (...args) => httpGateway.accounts(...args),
+        quotas: (...args) => httpGateway.quotas(...args),
+        async probe(target, question) { probed.push(target.user); return output(question); },
+      },
+    });
+    const page = input => scanner.dispatch(input, undefined, true);
+    try {
+      const preview = await page({ op: 'preview' });
+      expect(preview.accounts).toBe(3);
+      expect(preview.total).toBe(3);
+      expect(preview.quotaUnavailable).toBeUndefined();
+      const byLabel = new Map(preview.accountOptions.map(item => [item.label, item]));
+      expect(byLabel.get('healthy@example.invalid')).not.toHaveProperty('quotaExhausted');
+      expect(byLabel.get('fiveh@example.invalid')).toMatchObject({ quotaExhausted: true, exhaustedWindows: ['5 hours'] });
+      expect(byLabel.get('week@example.invalid')).toMatchObject({ quotaExhausted: true, exhaustedWindows: ['7 days'] });
+      expect(byLabel.get('off-empty@example.invalid')).toMatchObject({ quotaExhausted: true, exhaustedWindows: ['7 days'] });
+      expect(byLabel.get('off-ok@example.invalid')).not.toHaveProperty('quotaExhausted');
+      expect(byLabel.get('expired@example.invalid')).not.toHaveProperty('quotaExhausted');
+
+      const allIds = preview.accountOptions.map(item => item.id);
+      const manual = await page({ op: 'start', accountIds: allIds });
+      await scanner.idle();
+      expect([...new Set(probed)].sort()).toEqual(['expired@example.invalid', 'healthy@example.invalid', 'off-ok@example.invalid']);
+
+      const reviewRows = (await page({ op: 'details', runId: manual.runId, status: 'review' })).rows;
+      const healthyRow = reviewRows.find(row => row.label === 'healthy@example.invalid');
+      expect(healthyRow).toBeTruthy();
+
+      // Now healthy account runs out of 5h quota -> rerun must treat its review row as stale.
+      quotaEntries = quotaEntries.map(entry => entry.user === 'healthy@example.invalid'
+        ? { ...entry, windows: [{ name: '5 hours', remaining: 0, resetsAt: future }] } : entry);
+      probed.length = 0;
+      const rerun = await page({ op: 'rerun', runId: manual.runId, rowIds: [healthyRow.id] });
+      expect(rerun).toEqual({ runId: null, stale: [healthyRow.id] });
+      expect(probed).toHaveLength(0);
+
+      // Disabled recheck skips off-empty and only probes off-ok.
+      verdict = () => accepted('gpt-6.1-sol');
+      const recheck = await page({ op: 'start', mode: 'disabled' });
+      await scanner.idle();
+      expect([...new Set(probed)]).toEqual(['off-ok@example.invalid']);
+      expect((await page({ op: 'details', runId: recheck.runId })).rows).toHaveLength(1);
+
+      // Single-account quota entry without user still matches the sole official account.
+      rawAccounts.splice(1);
+      quotaEntries = [{ provider: 'codex', kind: 'subscription', windows: [{ name: '5 hours', remaining: 0, resetsAt: future }] }];
+      const sole = await page({ op: 'preview' });
+      expect(sole.accounts).toBe(0);
+      expect(sole.accountOptions[0]).toMatchObject({ quotaExhausted: true, exhaustedWindows: ['5 hours'] });
+
+      // Older gateway without /v1/magpie/quotas (404) degrades quietly; 500 flags quotaUnavailable.
+      quotaStatus = 404;
+      const noQuotaEndpoint = await page({ op: 'preview' });
+      expect(noQuotaEndpoint.accounts).toBe(1);
+      expect(noQuotaEndpoint.quotaUnavailable).toBeUndefined();
+      quotaStatus = 500;
+      const quotaError = await page({ op: 'preview' });
+      expect(quotaError.accounts).toBe(1);
+      expect(quotaError.quotaUnavailable).toBe(true);
+    } finally { store.close(); }
+  });
+
+  test('enableOnly enables selected non-degraded accounts first, disables all other official accounts, and respects safety guards', async () => {
+    const store = createStore(':memory:');
+    store.set('accountConcurrency', 1);
+    const now = Date.parse('2026-12-10T18:00:00+08:00');
+    const accounts = [
+      { ...managed('codex', 'a', ['codex/gpt-6.1-sol', 'codex/gpt-6-sol'], 'account'), enabled: false, displayLabel: 'a@example.invalid' },
+      { ...managed('codex', 'b', ['codex/gpt-6.1-sol'], 'account'), enabled: true, displayLabel: 'b@example.invalid' },
+      { ...managed('codex', 'c', ['codex/gpt-6.1-sol'], 'account'), enabled: true, displayLabel: 'c@example.invalid' },
+      { ...managed('codex', 'd', ['codex/gpt-6.1-sol'], 'account'), enabled: true, displayLabel: 'd@example.invalid' },
+      { ...managed('codex', 'e', ['codex/gpt-6.1-sol'], 'account'), enabled: false, displayLabel: 'e@example.invalid' },
+      { ...managed('codex', 'f', ['codex/gpt-6.1-sol'], 'account'), enabled: true, displayLabel: 'f@example.invalid' },
+      managed('codex', 'k', ['codex/gpt-6.1-sol'], 'key'),
+      managed('other', 'o', ['other/gpt-6.1-sol'], 'account'),
+    ];
+    store.block(accounts[0], now - 60_000);
+    store.confirmBlock(accounts[0].accountId);
+    const updates = [];
+    let failUpdate = null;
+    const gateway = {
+      canManage: true,
+      accounts: async provider => accounts.filter(account => !provider || account.provider === provider),
+      async probe(target, question) { return output(question); },
+      async update(account, enabled) {
+        updates.push([account.accountId, enabled]);
+        if (failUpdate) {
+          const error = failUpdate(account, enabled);
+          if (error) throw error;
+        }
+        account.enabled = enabled;
+        return enabled;
+      },
+    };
+    const scores = new Map([
+      [`${accounts[0].accountId}:codex/gpt-6.1-sol`, () => accepted('gpt-6.1-sol')],
+      [`${accounts[0].accountId}:codex/gpt-6-sol`, () => accepted('gpt-6-sol')],
+      [`${accounts[1].accountId}:codex/gpt-6.1-sol`, () => accepted('gpt-6.1-sol')],
+      [`${accounts[2].accountId}:codex/gpt-6.1-sol`, () => accepted('gpt-6-sol')],
+      [`${accounts[3].accountId}:codex/gpt-6.1-sol`, () => ({ accepted: null, candidate: 'gpt-6-sol', score: 0.5, reason: 'insufficient_margin_over_rival' })],
+    ]);
+    let currentTarget;
+    const scanner = createScanner({
+      store,
+      now: () => now,
+      sleep: skipDelay,
+      scorer: () => scores.get(`${currentTarget.accountId}:${currentTarget.model}`)(),
+      gateway: {
+        ...gateway,
+        async probe(target, question) { currentTarget = target; return output(question); },
+      },
+    });
+    const page = input => scanner.dispatch(input, undefined, true);
+    const mobile = input => scanner.dispatch(input, undefined, false, true);
+    try {
+      // Scan accounts a, b, c, d (leaving f untouched in this batch, e already disabled).
+      const { runId } = await page({ op: 'start', accountIds: accounts.slice(0, 4).map(account => account.accountId) });
+      await scanner.idle();
+      const allRows = (await page({ op: 'details', runId, resultStatus: 'all' })).rows;
+      const matchRows = allRows.filter(row => row.resultStatus === 'match');
+      const mismatchRow = allRows.find(row => row.resultStatus === 'mismatch');
+      const reviewRow = allRows.find(row => row.resultStatus === 'review');
+      expect(matchRows).toHaveLength(3); // a (2 models) + b (1 model)
+
+      // Access controls
+      await expect(scanner.dispatch({ op: 'enableOnly', runId, rowIds: [matchRows[0].id] }, 'codex', false, true))
+        .rejects.toMatchObject({ code: 'forbidden' });
+      await expect(mobile({ op: 'enableOnly', runId, rowIds: [matchRows[0].id] }))
+        .rejects.toMatchObject({ code: 'forbidden' });
+      await expect(scanner.reports({ op: 'enableOnly', runId, rowIds: [matchRows[0].id] }))
+        .rejects.toMatchObject({ code: 'forbidden' });
+
+      // Non-match rows are rejected as stale and never disable anything.
+      const invalid = await page({ op: 'enableOnly', runId, rowIds: [mismatchRow.id, reviewRow.id] });
+      expect(invalid).toMatchObject({ stale: [mismatchRow.id, reviewRow.id], skippedDisable: true, disabled: [] });
+      expect(updates).toHaveLength(0);
+
+      // Safety gate: if enabling the only selected (disabled) account fails, do not disable others.
+      failUpdate = (account, enabled) => enabled ? new ProbeError('upstream_error') : null;
+      const aMatchRow = matchRows.find(row => row.accountId === accounts[0].accountId);
+      const blockedBySafety = await page({ op: 'enableOnly', runId, rowIds: [aMatchRow.id] });
+      expect(blockedBySafety.skippedDisable).toBe(true);
+      expect(blockedBySafety.failed).toEqual([{ accountId: accounts[0].accountId, action: 'enable', reason: 'upstream_error' }]);
+      expect(blockedBySafety.disabled).toEqual([]);
+      expect(accounts[1].enabled).toBe(true);
+      expect(accounts[2].enabled).toBe(true);
+      failUpdate = null;
+      updates.length = 0;
+
+      // Happy path: select all 3 match rows (a twice + b once). Must enable a FIRST, keep b, disable c, d, f (not in batch!), ignore e, k, o.
+      const res = await mobile({ op: 'enableOnly', runId, rowIds: matchRows.map(row => row.id), confirmed: true });
+      expect(res).toEqual({
+        enabled: [accounts[0].accountId],
+        alreadyEnabled: [accounts[1].accountId],
+        disabled: [accounts[2].accountId, accounts[3].accountId, accounts[5].accountId],
+        alreadyDisabled: [accounts[4].accountId],
+        failed: [],
+        stale: [],
+        skippedDisable: false,
+      });
+      // Verify enable ran BEFORE any disable.
+      expect(updates[0]).toEqual([accounts[0].accountId, true]);
+      expect(updates.slice(1)).toEqual([
+        [accounts[2].accountId, false],
+        [accounts[3].accountId, false],
+        [accounts[5].accountId, false],
+      ]);
+      expect(accounts[0].enabled).toBe(true);
+      expect(accounts[1].enabled).toBe(true);
+      expect(accounts[2].enabled).toBe(false);
+      expect(accounts[3].enabled).toBe(false);
+      expect(accounts[4].enabled).toBe(false);
+      expect(accounts[5].enabled).toBe(false);
+      expect(accounts[6].enabled).toBe(true); // API key untouched
+      expect(accounts[7].enabled).toBe(true); // other provider untouched
+      // Account a removed from blocked; c, d, f added to blocked so they can be restored.
+      const blockedIds = (await page({ op: 'state' })).blocked.map(item => item.accountId).sort();
+      expect(blockedIds).toEqual([accounts[2].accountId, accounts[3].accountId, accounts[5].accountId].sort());
+
+      // Disabled-recheck batch (mode: 'disabled') produces non_luna rows that also work with enableOnly,
+      // and partial disable failures keep going without leaving ghost blocks on 4xx rejection.
+      scores.set(`${accounts[4].accountId}:codex/gpt-6.1-sol`, () => accepted('gpt-6.1-sol'));
+      scores.set(`${accounts[5].accountId}:codex/gpt-6.1-sol`, () => accepted('gpt-6.1-sol'));
+      const recheck = await page({ op: 'start', mode: 'disabled' });
+      await scanner.idle();
+      const nonLunaRows = (await page({ op: 'details', runId: recheck.runId, resultStatus: 'non_luna' })).rows;
+      const eRow = nonLunaRows.find(row => row.accountId === accounts[4].accountId);
+      expect(eRow).toBeTruthy();
+      updates.length = 0;
+      failUpdate = (account, enabled) => !enabled && account.accountId === accounts[0].accountId ? new ProbeError('request_rejected', 400) : null;
+      const recheckEnable = await page({ op: 'enableOnly', runId: recheck.runId, rowIds: [eRow.id] });
+      expect(recheckEnable).toMatchObject({
+        enabled: [accounts[4].accountId],
+        alreadyEnabled: [],
+        disabled: [accounts[1].accountId],
+        failed: [{ accountId: accounts[0].accountId, action: 'disable', reason: 'request_rejected' }],
+        skippedDisable: false,
+      });
+      expect(updates[0]).toEqual([accounts[4].accountId, true]);
+      expect(accounts[4].enabled).toBe(true);
+      expect(accounts[0].enabled).toBe(true);
+      expect(accounts[1].enabled).toBe(false);
+      expect(store.blockPending()).toHaveLength(0);
     } finally { store.close(); }
   });
 });

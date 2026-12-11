@@ -56,9 +56,14 @@ h1 { font-size: clamp(23px, 3vw, 29px); line-height: 1.25; letter-spacing: -.02e
 h2 { font-size: 19px; line-height: 1.35; margin-bottom: 14px }
 h3 { font-size: 15px }
 .card { padding: 20px; margin: 0 0 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 15px; box-shadow: var(--shadow) }
-#confirmAccount { margin: auto; width: min(440px, calc(100% - 32px)); color: var(--text); overflow-wrap: anywhere }
-#confirmAccount p { margin-bottom: 12px }
-#confirmAccount::backdrop { background: #0008 }
+#confirmAccount, #confirmEnableOnly { margin: auto; width: min(460px, calc(100% - 32px)); color: var(--text); overflow-wrap: anywhere }
+#confirmAccount p, #confirmEnableOnly p { margin-bottom: 12px }
+#confirmAccount::backdrop, #confirmEnableOnly::backdrop { background: #0008 }
+.confirm-account-list {
+  list-style: none; margin: 0 0 14px; padding: 8px 10px; max-height: 180px; overflow: auto;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--soft); font-size: 13px;
+}
+.confirm-account-list li + li { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--border) }
 .notice { width: 100%; padding: 9px 13px; border-radius: 9px; background: var(--soft); overflow-wrap: anywhere }
 .muted { color: var(--muted); font-size: 13px }
 #estimate, #progress { margin-top: 10px }
@@ -112,9 +117,12 @@ h3 { font-size: 15px }
 }
 .account-option input { grid-row: span 2 }
 .account-option[data-selected] { border-color: var(--primary); background: var(--primary-soft) }
+.account-option[data-exhausted]:not([data-exhausted=""]) { opacity: .62; cursor: not-allowed; background: var(--soft) }
 .account-name { min-width: 0; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2 }
-.account-badge { grid-column: 2; justify-self: start; padding: 1px 6px; border-radius: 5px; background: var(--soft); color: var(--muted); font-size: 12px }
-.account-option[data-enabled="true"] .account-badge { background: var(--green-soft); color: var(--green) }
+.account-badges { grid-column: 2; display: flex; flex-wrap: wrap; gap: 4px; align-items: center }
+.account-badge { padding: 1px 6px; border-radius: 5px; background: var(--soft); color: var(--muted); font-size: 12px }
+.account-option[data-enabled="true"] .account-badge:not(.account-badge-exhausted) { background: var(--green-soft); color: var(--green) }
+.account-badge-exhausted { background: var(--red-soft); color: var(--red) }
 .account-empty { padding: 10px 12px 16px }
 .account-pages { display: flex; gap: 8px; align-items: center; font-variant-numeric: tabular-nums }
 .account-help { margin-top: 6px }

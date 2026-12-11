@@ -63,6 +63,21 @@ function safeLabel(user, kind, id) {
   return `${part(login)}••${domain ? '@' + part(domain) + '••' : ''} · ${id.slice(-6)}`;
 }
 
+export function exhaustedWindows(entry, nowMs = Date.now()) {
+  if (!entry || !Array.isArray(entry.windows) || !entry.windows.length) return [];
+  const exhausted = [];
+  for (const win of entry.windows) {
+    if (!win || win.unlimited === true) continue;
+    const resetMs = typeof win.resetsAt === 'string' && win.resetsAt ? Date.parse(win.resetsAt) : NaN;
+    if (Number.isFinite(resetMs) && resetMs <= nowMs) continue;
+    const depleted = typeof win.remaining === 'number' && Number.isFinite(win.remaining)
+      ? win.remaining <= 0
+      : typeof win.used === 'number' && Number.isFinite(win.used) && win.used >= 100;
+    if (depleted) exhausted.push(typeof win.name === 'string' && win.name ? win.name : '额度');
+  }
+  return exhausted;
+}
+
 export function createGateway({ url, secret, adminKey, fetcher = fetch, probeTimeout = 120_000 }) {
   const origin = loopback(url);
   const keyShape = /^[\x21-\x7e]{12,512}$/;
@@ -195,5 +210,33 @@ export function createGateway({ url, secret, adminKey, fetcher = fetch, probeTim
     return current.enabled;
   }
 
-  return { accounts, probe, update, canManage };
+  async function quotas(provider, signal) {
+    if (provider && !providerPattern.test(provider)) throw new ProbeError('invalid_selection');
+    const response = await request('/v1/magpie/quotas', { signal, timeout: 15_000 });
+    const list = Array.isArray(response) ? response : Array.isArray(response?.data) ? response.data : null;
+    if (!list) throw new ProbeError('invalid_catalog');
+    return list.flatMap(item => {
+      const pid = item?.provider;
+      if (typeof pid !== 'string' || !providerPattern.test(pid) || (provider && pid !== provider)) return [];
+      const windows = Array.isArray(item.windows) ? item.windows.flatMap(win => {
+        if (!win || typeof win !== 'object') return [];
+        return [{
+          name: typeof win.name === 'string' ? win.name : '',
+          remaining: typeof win.remaining === 'number' && Number.isFinite(win.remaining) ? win.remaining : null,
+          used: typeof win.used === 'number' && Number.isFinite(win.used) ? win.used : null,
+          unlimited: win.unlimited === true,
+          resetsAt: typeof win.resetsAt === 'string' ? win.resetsAt : null,
+        }];
+      }) : [];
+      return [{
+        provider: pid,
+        kind: typeof item.kind === 'string' ? item.kind : '',
+        user: typeof item.user === 'string' ? item.user : undefined,
+        error: typeof item.error === 'string' && item.error ? item.error : undefined,
+        windows,
+      }];
+    });
+  }
+
+  return { accounts, quotas, probe, update, canManage };
 }

@@ -45,7 +45,7 @@ export function serveModelTrace({ port, scanner, fullToken, summaryToken, report
     'Content-Security-Policy': `default-src 'none'; script-src 'self' ${origin}; style-src 'self' ${origin}; connect-src 'self' ${origin}; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* app: wails: http://wails.localhost; base-uri 'none'; form-action 'none'`,
   };
   return Bun.serve({
-    hostname: '127.0.0.1', port, idleTimeout: 60, maxRequestBodySize: 160_000,
+    hostname: '127.0.0.1', port, idleTimeout: 120, maxRequestBodySize: 160_000,
     async fetch(request) {
       if (request.headers.get('host') !== `127.0.0.1:${port}`) return new Response('Forbidden', { status: 403 });
       const { pathname } = new URL(request.url);
